@@ -5,18 +5,16 @@
  * 配置读写、访谈创建与推进、模拟受访者、口语润色、记录列表与导出。
  */
 
-import { mkdir, readdir, readFile, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { basename, extname, join } from 'node:path'
 
 import {
   createInterview,
   listInterviews,
-  listTrash,
-  requireActive,
-  setTrashed,
   normalizeFolderName,
   openStore,
+  purgeTrash,
   readConfig,
   readFolders,
   readInterview,
@@ -35,7 +33,7 @@ import { documentArchive } from './documents.js'
 export const name = 'parable-workbench'
 
 /** 与 package.json 保持一致；改动时同步两处。 */
-export const VERSION = '0.7.16'
+export const VERSION = '0.7.20'
 
 /** 需要的 Cordis 服务。 */
 export const inject = ['webServer', 'agentLoop', 'agentDefaultModel', 'llm']
@@ -176,7 +174,11 @@ export function apply(ctx, config = {}) {
     return () => { speech = undefined }
   }))
   let storePromise
-  const store = () => (storePromise ??= openStore(config.dataHome))
+  // 回收站已取消：首次打开存储时把旧回收索引里的条目标记删除，再移除索引目录。
+  const store = () => (storePromise ??= openStore(config.dataHome).then(async root => {
+    await purgeTrash(root)
+    return root
+  }))
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
@@ -256,21 +258,20 @@ export function apply(ctx, config = {}) {
         }
 
         archive ??= documentArchive(ctx, root)
-        const bin = route.match(/^\/trash\/(documents|interviews)$/)
-        if (bin && method === 'GET') {
-          reply(res, 200, await listTrash(root, bin[1]))
+        const pageShot = /^\/documents\/([a-f0-9]{64})\/page\/(\d{1,4})\.png$/.exec(route)
+        if (pageShot && method === 'GET') {
+          const png = await archive.page(pageShot[1], Number(pageShot[2]))
+          if (!png) { reply(res, 404, { error: '没有这一页' }); return }
+          res.statusCode = 200
+          res.setHeader('content-type', 'image/png')
+          res.setHeader('cache-control', 'private, max-age=86400')
+          res.setHeader('content-length', png.length)
+          res.end(png)
           return
         }
-        const recycle = route.match(/^\/(documents|interviews)\/([a-zA-Z0-9-]{1,80})(\/restore)?$/)
-        if (recycle && (recycle[3] ? method === 'POST' : method === 'DELETE')) {
-          const [, type, id, restore] = recycle
-          const result = await withInterviewLock('trash/' + type + '/' + id, async () => {
-            if (type === 'documents') return archive.trash(id, !restore)
-            const record = await readInterview(root, id)
-            if (!record) throw invalid('找不到这条记录', 404)
-            return setTrashed(root, type, id, record.title, !restore)
-          })
-          reply(res, 200, result)
+        const locateRoute = /^\/documents\/([a-f0-9]{64})\/locate$/.exec(route)
+        if (locateRoute && method === 'GET') {
+          reply(res, 200, await archive.locate(locateRoute[1], url.searchParams.get('quote') || '', Number(url.searchParams.get('page')) || 1))
           return
         }
         if (route === '/documents' && method === 'GET') {
@@ -281,12 +282,14 @@ export function apply(ctx, config = {}) {
           reply(res, 201, await archive.upload(url.searchParams.get('name') || '', await readRawBody(req)))
           return
         }
-        const documentRoute = route.match(/^\/documents\/([a-f0-9]{64})(?:\/(analyze|transcript|preview))?$/)
+        const documentRoute = route.match(/^\/documents\/([a-f0-9]{64})(?:\/(analyze|transcript|preview|retext))?$/)
         if (documentRoute) {
           const [, id, action] = documentRoute
           if (!action && method === 'GET') reply(res, 200, await archive.detail(id))
           else if (!action && method === 'PUT') reply(res, 200, await archive.label(id, await readBody(req)))
+          else if (!action && method === 'DELETE') reply(res, 200, await archive.remove(id))
           else if (action === 'analyze' && method === 'POST') reply(res, 202, await archive.analyze(id, url.searchParams.get('reanalyze') === '1'))
+          else if (action === 'retext' && method === 'POST') reply(res, 200, await archive.retext(id))
           else if (action === 'preview' && method === 'GET') {
             await modelOutput(req, res, (notify, signal) => archive.follow(id, notify, signal))
           } else if (action === 'transcript' && method === 'GET') {
@@ -367,7 +370,7 @@ export function apply(ctx, config = {}) {
           if (next.length === folders.length) throw Object.assign(new Error('文件夹不存在'), { statusCode: 404 })
           await writeFolders(root, next)
           // 里面的记录退回未分类，不删数据。
-          const rows = await listInterviews(root, { includeTrashed: true })
+          const rows = await listInterviews(root)
           for (const row of rows) {
             if (row.folder !== id) continue
             const fresh = await readInterview(root, row.id)
@@ -477,10 +480,7 @@ export function apply(ctx, config = {}) {
             // 同一次准备仅创建一次；重试直接恢复，不重复计费或生成首问。
             const created = await withInterviewLock(prep.id, async () => {
               const existing = await readInterview(root, prep.id)
-              if (existing) {
-                await requireActive(root, 'interviews', prep.id)
-                return existing
-              }
+              if (existing) return existing
               const clue = prep.evidence[Number(body.topic) || 0]
               const opening = body.freeOpening ? '' : clue?.question
               return createInterview(root, { config, preparationId: prep.id, person: prep.person, opening,
@@ -506,10 +506,20 @@ export function apply(ctx, config = {}) {
         }
 
         const [, id, action] = match
-        await requireActive(root, 'interviews', id)
         const interview = await readInterview(root, id)
         if (!interview) {
           reply(res, 404, { error: '访谈不存在', code: 'NOT_FOUND' })
+          return
+        }
+
+        // 取消回收站：删除即销毁记录与导入的原件，不做软删除。与同场生成共用一把锁，避免写回。
+        if (method === 'DELETE' && action === undefined) {
+          await withInterviewLock(id, async () => {
+            await rm(join(root.interviewDir, id + '.json'), { force: true })
+            await rm(join(root.root, 'imports', id), { recursive: true, force: true })
+          })
+          releaseAgent?.(id)
+          reply(res, 200, { id, title: interview.title, removed: true })
           return
         }
 
