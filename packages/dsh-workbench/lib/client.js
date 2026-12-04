@@ -11,7 +11,7 @@ let createPortal = null
 try { createPortal = require('react-dom').createPortal ?? null } catch { /* 老宿主没有 react-dom */ }
 
 /** 与 package.json / lib/index.js 保持一致；用于发现“页面新、服务端旧”。 */
-const CLIENT_VERSION = '0.7.15'
+const CLIENT_VERSION = '0.7.16'
 
 /* ------------------------------------------------------------------ *
  * 设计令牌
@@ -443,11 +443,11 @@ const CSS = `
 .pw-cases-heading p { margin: 0; color: ${T.muted}; font-size: 13px; line-height: 1.8; }
 .pw-cases-list {
   display: flex; align-items: stretch; gap: 12px; margin: 0; padding: 2px 1px 12px; list-style: none;
-  overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; scroll-snap-type: x proximity;
+  overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none;
 }
 .pw-cases-list::-webkit-scrollbar { display: none; }
 .pw-cases-list:focus-visible { outline: 2px solid ${T.accent}; outline-offset: 2px; }
-.pw-case-item { flex: 0 0 min(82%, 270px); min-width: 0; display: flex; scroll-snap-align: start; }
+.pw-case-item { flex: 0 0 min(82%, 270px); min-width: 0; display: flex; }
 .pw-case {
   box-sizing: border-box; flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 7px;
   padding: 14px 15px 12px; background: ${T.card}; border: 1px solid ${T.line}; border-radius: 12px;
@@ -466,7 +466,7 @@ const CSS = `
 .pw-cases-rail { display: flex; align-items: center; gap: 14px; margin: 14px 0 0; }
 .pw-cases-range {
   -webkit-appearance: none; appearance: none; flex: 1; min-width: 0; height: 22px; margin: 0; padding: 0;
-  border-radius: 999px; cursor: pointer; background-color: transparent; background-repeat: no-repeat;
+  border-radius: 999px; cursor: default; background-color: transparent; background-repeat: no-repeat;
   background-image: linear-gradient(to right, ${T.accent} 0 var(--pw-fill, 0%), #cfd3d8 var(--pw-fill, 0%) 100%);
   background-size: 100% 8px; background-position: 0 50%;
 }
@@ -474,13 +474,12 @@ const CSS = `
 .pw-cases-range::-webkit-slider-runnable-track { height: 8px; background: transparent; border-radius: 999px; }
 .pw-cases-range::-webkit-slider-thumb {
   -webkit-appearance: none; appearance: none; width: 34px; height: 16px; margin-top: -4px; border-radius: 999px;
-  background: ${T.accent}; border: 2px solid #fff; box-shadow: 0 1px 5px rgba(0, 0, 0, .28); cursor: grab;
+  background: ${T.accent}; border: 2px solid #fff; box-shadow: 0 1px 5px rgba(0, 0, 0, .28); cursor: default;
 }
-.pw-cases-range:active::-webkit-slider-thumb { cursor: grabbing; }
 .pw-cases-range::-moz-range-track { height: 8px; background: transparent; border-radius: 999px; }
 .pw-cases-range::-moz-range-thumb {
   width: 34px; height: 16px; border-radius: 999px; background: ${T.accent}; border: 2px solid #fff;
-  box-shadow: 0 1px 5px rgba(0, 0, 0, .28); cursor: grab;
+  box-shadow: 0 1px 5px rgba(0, 0, 0, .28); cursor: default;
 }
 .pw-cases-range:focus-visible { outline: 2px solid ${T.accent}; outline-offset: 4px; border-radius: 999px; }
 .pw-cases-count { color: ${T.muted}; font: 11.5px/1.5 ${T.sans}; white-space: nowrap; }
@@ -2697,17 +2696,21 @@ const ABOUT_CASES = [
 
 function CaseStrip() {
   const track = useRef(null)
+  const range = useRef(null)
   const frame = useRef(0)
-  const [progress, setProgress] = useState(0)
   const [scrollable, setScrollable] = useState(false)
   const [openCase, setOpenCase] = useState(null)
 
+  // 直接写 input 的 value 和填充比例，不走 setState：每帧重渲染会让拖拽发涩。
   const sync = () => {
     const node = track.current
-    if (!node) return
+    const input = range.current
+    if (!node || !input) return
     const max = node.scrollWidth - node.clientWidth
+    const ratio = max > 4 ? Math.min(1, Math.max(0, node.scrollLeft / max)) : 0
+    input.value = String(Math.round(ratio * 1000))
+    input.style.setProperty('--pw-fill', `${(ratio * 100).toFixed(1)}%`)
     setScrollable(max > 4)
-    setProgress(max > 4 ? node.scrollLeft / max : 0)
   }
 
   useEffect(() => {
@@ -2772,13 +2775,14 @@ function CaseStrip() {
           h('span', { className: 'pw-case-more' }, item.pdf ? '阅读完整调研（PDF）↗' : '阅读完整调研 ↗'))))),
     h('div', { className: 'pw-cases-rail' },
       h('input', {
+        ref: range,
         className: 'pw-cases-range',
         type: 'range',
         min: 0,
         max: 1000,
         step: 1,
-        value: Math.round(progress * 1000),
-        style: { '--pw-fill': `${Math.round(progress * 100)}%` },
+        defaultValue: 0,
+        style: { '--pw-fill': '0%' },
         disabled: !scrollable,
         'aria-label': '案例浏览进度',
         onChange: seek,
