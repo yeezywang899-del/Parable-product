@@ -3,7 +3,7 @@
  * 一条访谈一个 JSON 文件，写入走「临时文件 + 原子改名」。
  */
 
-import { access, mkdir, readFile, rename, readdir, writeFile, unlink } from 'node:fs/promises'
+import { access, mkdir, readFile, rename, readdir, writeFile, unlink, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
@@ -188,70 +188,41 @@ export function summarize(interview) {
   }
 }
 
-/** 独立的回收索引让后台任务可以保存原记录和总结，不会把已删除的条目重新放回列表。 */
-function trashDirectory(store, type) {
-  if (!['documents', 'interviews'].includes(type)) throw new Error('未知回收站')
-  return join(store.root, 'trash', type)
-}
-
-function trashPath(store, type, id) {
-  if (typeof id !== 'string' || !/^[a-zA-Z0-9-]{1,80}$/.test(id)) throw Object.assign(new Error('无效的回收项编号'), { statusCode: 400 })
-  return join(trashDirectory(store, type), id + '.json')
-}
-
-export async function trashedIds(store, type) {
-  const files = await readdir(trashDirectory(store, type)).catch(error => {
-    if (error.code === 'ENOENT') return []
-    throw error
-  })
-  return new Set(files.filter(name => name.endsWith('.json')).map(name => name.slice(0, -5)))
-}
-
-export async function isTrashed(store, type, id) {
-  try { await access(trashPath(store, type, id)); return true }
-  catch (error) { if (error.code === 'ENOENT') return false; throw error }
-}
-
-export async function requireActive(store, type, id) {
-  if (await isTrashed(store, type, id)) throw Object.assign(new Error('该项已移入回收站，可恢复后再使用'), { statusCode: 409 })
-}
-
-export async function listTrash(store, type) {
-  const rows = []
-  for (const id of await trashedIds(store, type)) {
-    try { rows.push(JSON.parse(await readFile(trashPath(store, type, id), 'utf8'))) }
-    catch (error) { if (error.code !== 'ENOENT') throw error } // 列表读取中允许另一页恢复该项。
+/**
+ * 取消回收站后的一次性清理：旧版本把删除的条目记在 trash 索引里，原文件仍留在 materials / interviews。
+ * 启动时按索引把对应数据真正删掉，再移除索引目录，避免已删除的条目光秃秃地回到列表。
+ */
+export async function purgeTrash(store) {
+  const legacy = join(store.root, 'trash')
+  for (const type of ['documents', 'interviews']) {
+    let files = []
+    try { files = await readdir(join(legacy, type)) } catch { continue }
+    for (const file of files) {
+      if (!file.endsWith('.json')) continue
+      const id = file.slice(0, -5)
+      if (!/^[a-zA-Z0-9-]{1,80}$/.test(id)) continue
+      const target = type === 'documents' ? join(store.root, 'materials', id) : join(store.interviewDir, id + '.json')
+      await rm(target, { recursive: true, force: true }).catch(error => console.error('[parable] 删除回收项失败', error.message))
+      await rm(join(store.root, 'imports', id), { recursive: true, force: true }).catch(error => console.error('[parable] 删除回收原件失败', error.message))
+    }
   }
-  return rows.sort((a, b) => b.deletedAt.localeCompare(a.deletedAt))
-}
-
-/** 同一条目由路由串行处理。重复删除保留最初时间，重复恢复返回相同状态。 */
-export async function setTrashed(store, type, id, name, deleted) {
-  const path = trashPath(store, type, id)
-  if (deleted) {
-    await mkdir(trashDirectory(store, type), { recursive: true })
-    if (!await isTrashed(store, type, id)) await writeJson(path, { id, name, deletedAt: new Date().toISOString() })
-  } else {
-    await changeFileEntry(() => unlink(path)).catch(error => { if (error.code !== 'ENOENT') throw error })
-  }
-  return { id, deleted }
+  await rm(legacy, { recursive: true, force: true }).catch(error => console.error('[parable] 移除回收站目录失败', error.message))
 }
 
 /**
  * 列出全部访谈，按创建时间倒序。
  * @param {{interviewDir: string}} store
  */
-export async function listInterviews(store, { includeTrashed = false } = {}) {
+export async function listInterviews(store) {
   let names = []
   try {
     names = await readdir(store.interviewDir)
   } catch {
     return []
   }
-  const hidden = includeTrashed ? new Set() : await trashedIds(store, 'interviews')
   const rows = []
   for (const name of names) {
-    if (!name.endsWith('.json') || hidden.has(name.slice(0, -5))) continue
+    if (!name.endsWith('.json')) continue
     try {
       rows.push(JSON.parse(await readFile(join(store.interviewDir, name), 'utf8')))
     } catch {

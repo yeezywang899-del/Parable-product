@@ -7,7 +7,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, extname, join } from 'node:path'
 import { extractDocument } from './document-text.js'
 import { normalizeDocumentText } from './markdown-text.js'
-import { requireActive, readInterview, writeJson } from './store.js'
+import { readInterview, writeJson } from './store.js'
 
 const hash = value => createHash('sha256').update(value).digest('hex')
 export function invalid(message, statusCode = 400) {
@@ -182,7 +182,6 @@ export async function prepare(ctx, store, input, progress = () => {}) {
     if (!['use', 'private', 'exclude'].includes(ref.access)) throw invalid('请选择资料用途')
     if (ref.access === 'exclude') continue
     // 新访谈只接受当前资料；历史引用单独从当时保存的快照读取。
-    await requireActive(store, ref.archive ? 'interviews' : 'documents', safeId(ref.id))
     const { name, text } = await sourceText(store, ref)
     const source = { id: safeId(ref.id), archive: Boolean(ref.archive), name, access: ref.access, kind: String(ref.kind || '访谈'), author: String(ref.author || '未知').slice(0, 100) }
     sources.push(source)

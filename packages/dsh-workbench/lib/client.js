@@ -11,7 +11,7 @@ let createPortal = null
 try { createPortal = require('react-dom').createPortal ?? null } catch { /* 老宿主没有 react-dom */ }
 
 /** 与 package.json / lib/index.js 保持一致；用于发现“页面新、服务端旧”。 */
-const CLIENT_VERSION = '0.7.16'
+const CLIENT_VERSION = '0.7.20'
 
 /* ------------------------------------------------------------------ *
  * 设计令牌
@@ -278,19 +278,12 @@ const CSS = `
 .pw-doc-filters { align-items:end; padding:15px 0 22px }
 .pw-doc-field { display:grid; gap:5px; color:#5f656e; font-size:13px; min-width:120px }
 .pw-doc-field input,.pw-doc-field select,.pw-source-picker input[type=search] { font-family:${T.sans}; font-size:13px; padding:9px 12px; background:#ffffff; color:#4a4f57; border:1px solid #dee1e5; border-radius:8px }
-.pw-doc-item,.pw-bin-row,.pw-bin-actions { display:flex; gap:12px; align-items:center }
-.pw-doc-item { background:#ffffff; border-bottom:1px solid #dee1e5; padding-right:12px }
+.pw-doc-item { display:flex; gap:12px; align-items:center; background:#ffffff; border-bottom:1px solid #dee1e5; padding-right:12px }
 .pw-doc-item .pw-doc-row { flex:1; min-width:0; border-bottom:0 }
-.pw-bin { display:flex; flex-direction:column; max-height:80vh; max-width:90vw }
-.pw-bin h3 { margin:0 0 12px }
-.pw-bin-list { overflow:auto; min-height:0 }
-.pw-bin-row { justify-content:space-between; padding:10px 0; border-bottom:1px solid #dee1e5; overflow-wrap:anywhere }
-.pw-bin-row small { display:block; color:#5f656e; margin-top:4px }
-.pw-bin-actions { justify-content:flex-end; margin-top:18px }
 .pw-doc-list { border-top:1px solid #dee1e5 }
 .pw-doc-row { background:#ffffff; border:0; border-bottom:1px solid #dee1e5; color:inherit; width:100%; padding:16px; text-align:left; cursor:pointer }
 .pw-doc-row:hover,.pw-pick-list label:hover { background:#f7f8f9 }
-.pw-doc-row strong { flex:1; min-width:150px; overflow-wrap:anywhere; font-family:${T.sans}; font-size:16px; font-weight:400; color:${T.ink} }
+.pw-doc-row strong { flex:1; min-width:150px; overflow-wrap:anywhere; font-family:${T.sans}; font-size:14px; font-weight:400; color:${T.inkSoft} }
 .pw-doc-row small { min-width:5em; text-align:end; font-size:12px }
 .pw-doc-spread { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:20px; align-items:start }
 .pw-doc-panel,.pw-source-picker { background:#ffffff; border:1px solid #dee1e5; border-radius:14px; padding:20px; overflow-wrap:anywhere }
@@ -319,6 +312,14 @@ const CSS = `
 .pw-source-pane strong { font-weight:600; color:${T.ink} }
 .pw-source-pane a { color:${T.accent}; text-decoration:underline }
 .pw-source-pane mark { background:${T.accentWash}; color:${T.accentDeep}; border-radius:2px; padding:0 1px }
+/* PDF 原页面：页面图按栏宽缩放，高亮按归一化坐标叠在图上。 */
+.pw-pdf { flex:1 1 auto; min-height:0; overflow:auto; padding:2px 2px 8px; background:#f2f3f4; border:1px solid #eceef0; border-radius:8px }
+.pw-pdf-frame { position:relative; display:block }
+.pw-pdf-frame img { display:block; width:100%; height:auto; background:#ffffff; border-radius:4px; box-shadow:0 1px 4px rgba(27,29,33,.14) }
+.pw-pdf-hit { position:absolute; background:rgba(227,188,195,.45); outline:1px solid #d79aa4; border-radius:2px; pointer-events:none }
+.pw-page-nav { padding:2px 0 8px }
+/* 一条引文覆盖连续多段时，被覆盖的段落统一加浅底和左侧细线。 */
+.pw-source-pane .is-cited { background:rgba(125,48,59,.045); box-shadow:inset 2px 0 0 #e9c9ce }
 /* 说话人胶囊：浅底、同色描边、深色字，按出场顺序取 5 色之一。 */
 .pw-speaker { display:inline-flex; align-items:center; justify-content:center; margin-right:8px; padding:0 8px; border:1px solid; border-radius:999px; font-family:${T.sans}; font-size:11.5px; line-height:1.75; letter-spacing:.02em; white-space:nowrap; vertical-align:1px }
 .pw-source-ref { font-family:${T.sans}; font-size:10.5px; color:${T.accent}; vertical-align:super; margin-left:1px; letter-spacing:.02em }
@@ -327,6 +328,10 @@ const CSS = `
 .pw-ref[aria-pressed=true] { background:${T.accentWash}; border-radius:3px }
 .pw-legacy { display:flex; align-items:center; gap:10px; flex-wrap:wrap; padding:8px 0 2px; border-bottom:1px solid ${T.lineSoft}; margin-bottom:8px }
 .pw-legacy p { margin:0; color:#5f656e; font-size:12.5px; line-height:1.7 }
+/* 总结面板标题行：标题左，重新分析在右，不再挤在内容里。 */
+.pw-doc-panel-head { display:flex; align-items:baseline; justify-content:space-between; gap:12px }
+.pw-doc-panel-head h3 { margin:6px 0 12px }
+.pw-doc-panel-head .pw-btn { flex:0 0 auto }
 .pw-pick-list small { display:block }
 .pw-doc-error { white-space:pre-line; color:#9e3b22 }
 .pw-prep-picks { margin-top:16px }
@@ -902,7 +907,7 @@ function sourceBlocks(lines, start, { heuristic = false, speakers = [] } = {}) {
 }
 
 /** 只有引文经过服务端逐字比对后才显示按钮；高亮位置采用同一份归档正文的段号和偏移。 */
-function DocumentReader({ row, families, kinds, onRefresh, onImport, onBack, onTrash }) {
+function DocumentReader({ row, families, kinds, onRefresh, onImport, onBack, onDelete }) {
   const [doc, setDoc] = useState(null)
   const [family, setFamily] = useState(row.family)
   const [kind, setKind] = useState(row.kind)
@@ -911,6 +916,8 @@ function DocumentReader({ row, families, kinds, onRefresh, onImport, onBack, onT
   const [saving, setSaving] = useState(false)
   const [reloadKey, setReloadKey] = useState(0)
   const [liveSummary, setLiveSummary] = useState(null)
+  const [retext, setRetext] = useState(false)
+  const [retexting, setRetexting] = useState(false)
   useEffect(() => {
     if (row.status !== 'pending') { if (row.status === 'failed') setLiveSummary(null); return }
     setLiveSummary(null)
@@ -926,12 +933,32 @@ function DocumentReader({ row, families, kinds, onRefresh, onImport, onBack, onT
   const pageSize = 48
   const mark = useRef(null)
   const reader = useRef(null)
+  const pdf = row.format === 'pdf'
+  const [viewMode, setViewMode] = useState(pdf ? 'page' : 'text')
+  const [pdfPage, setPdfPage] = useState(1)
+  const [pdfFailed, setPdfFailed] = useState(false)
+  const [hits, setHits] = useState(null)
+  const totalPages = doc?.pages?.length ? Math.max(...doc.pages) : 1
   useEffect(() => {
     let active = true
     api('/documents/' + row.id).then(data => { if (active) { setDoc(data); setError('') } })
       .catch(err => { if (active) setError(err.message) })
     return () => { active = false }
   }, [row.id, row.status, reloadKey])
+  /* 原页面模式下，按引文在 PDF 文字层里定位矩形；失败就停在文字版。 */
+  useEffect(() => {
+    if (!pdf || pdfFailed || viewMode !== 'page' || !doc || !citation?.quote) return undefined
+    const controller = new AbortController()
+    const pageNumber = doc.pages?.[citation.p - 1] ?? 1
+    api('/documents/' + row.id + '/locate?page=' + pageNumber + '&quote=' + encodeURIComponent(citation.quote))
+      .then(data => {
+        if (controller.signal.aborted) return
+        setHits(data)
+        if (Number.isInteger(data?.page)) setPdfPage(data.page)
+      })
+      .catch(() => { if (!controller.signal.aborted) setHits(null) })
+    return () => controller.abort()
+  }, [pdf, pdfFailed, viewMode, doc, citation, row.id])
   useEffect(() => {
     // 只滚动原文栏，保留正在阅读的总结位置；窄屏时将原文栏带入视野。
     if (!mark.current) return
@@ -949,15 +976,26 @@ function DocumentReader({ row, families, kinds, onRefresh, onImport, onBack, onT
     } catch (err) { setError(err.message) }
     finally { setSaving(false) }
   }
+  /* 按原件重抽原文：段落会重排，总结先清空，随后由用户点「生成总结」。 */
+  async function retextSource() {
+    setRetexting(true); setError('')
+    try {
+      await api('/documents/' + row.id + '/retext', { method: 'POST' })
+      setRetext(false)
+      await onRefresh()
+      setReloadKey(k => k + 1)
+    } catch (err) { setError(err.message); setRetext(false) }
+    finally { setRetexting(false) }
+  }
   const withSuggestions = (value, onChange, list) => h('input', { value, list, maxLength: 80, placeholder: '选择或输入名称', onChange: e => onChange(e.target.value) })
-  const location = p => (doc?.pages?.[p-1] ? '第 ' + doc.pages[p-1] + ' 页 · ' : '') + '第 ' + p + ' 段'
+  const location = c => (doc?.pages?.[c.p-1] ? '第 ' + doc.pages[c.p-1] + ' 页 · ' : '') + '第 ' + c.p + (c.to > c.p ? '–' + c.to : '') + ' 段'
   const sections = doc?.status === 'done' ? doc.sections : (liveSummary?.sections || doc?.sections || [])
   /* 旧总结没有句子位置：不猜，提示重新分析。编号按全文档顺序，并跟着句末位置由前到后。 */
   const legacy = sections.some(section => section.citations.some(c => c.at === undefined))
   let number = 0
   const numbered = sections.map((section, index) => {
     const placed = section.citations
-      .map(c => ({ ...c, at: Number.isInteger(c.at) ? Math.min(section.body.length, c.at) : section.body.length }))
+      .map(c => ({ ...c, to: Number.isInteger(c.to) ? Math.max(c.p, c.to) : c.p, at: Number.isInteger(c.at) ? Math.min(section.body.length, c.at) : section.body.length }))
       .sort((a, b) => a.at - b.at)
     return { ...section, index, citations: placed.map(c => ({ ...c, no: ++number })) }
   })
@@ -968,10 +1006,17 @@ function DocumentReader({ row, families, kinds, onRefresh, onImport, onBack, onT
       parts.push(body.slice(cursor, target.at))
       parts.push(h('button', {
         key: 'ref' + target.no, type: 'button', className: 'pw-ref',
-        title: location(target.p) + (target.quote ? '：' + target.quote : ''),
-        'aria-label': '出处 ' + target.no + '，' + location(target.p),
+        title: location(target) + (target.quote ? '：' + target.quote : ''),
+        'aria-label': '出处 ' + target.no + '，' + location(target),
         'aria-pressed': citation?.no === target.no,
-        onClick: () => { setPage(Math.floor((target.p - 1) / pageSize)); setCitation(target) },
+        onClick: () => {
+          setPage(Math.floor((target.p - 1) / pageSize))
+          setCitation(target)
+          if (pdf && !pdfFailed) {
+            setViewMode('page')
+            setPdfPage(doc?.pages?.[target.p - 1] ?? 1)
+          }
+        },
       }, '[' + target.no + ']'))
       cursor = target.at
     }
@@ -1026,22 +1071,54 @@ function DocumentReader({ row, families, kinds, onRefresh, onImport, onBack, onT
     })
     return nodes
   }
+  /* 被当前引文覆盖的连续段落：浅底 + 左线，引文本身另有高亮。 */
+  const inRange = p => Boolean(citation) && Number.isInteger(p) && p >= citation.p && p <= (Number.isInteger(citation.to) ? citation.to : citation.p)
+  const citedClass = p => inRange(p) ? ' is-cited' : ''
   const sourceNodes = blocks => blocks.map((block, index) => {
     const key = 'b' + index
-    if (block.kind === 'code') return h('pre', { key }, h('code', null, block.lines.join('\n')))
+    const blockClass = citedClass(block.p).trim() || undefined
+    if (block.kind === 'code') return h('pre', { key, className: blockClass }, h('code', null, block.lines.join('\n')))
     if (block.kind === 'rule') return h('hr', { key })
     if (block.kind === 'speaker') {
       const tone = toneOf(block.name)
-      return h('p', { key, className: 'pw-turn' },
+      return h('p', { key, className: 'pw-turn' + citedClass(block.p) },
         h('span', { className: 'pw-speaker', style: { color: tone.color, background: tone.background, borderColor: tone.border } }, block.name),
         inlineNodes(block.text, block.offset, block.p, block.raw))
     }
-    if (block.kind === 'heading') return h('h' + Math.min(6, block.level + 3), { key }, inlineNodes(block.text, block.offset, block.p, block.raw))
-    if (block.kind === 'quote') return h('blockquote', { key }, inlineNodes(block.text, block.offset, block.p, block.raw))
+    if (block.kind === 'heading') return h('h' + Math.min(6, block.level + 3), { key, className: blockClass }, inlineNodes(block.text, block.offset, block.p, block.raw))
+    if (block.kind === 'quote') return h('blockquote', { key, className: blockClass }, inlineNodes(block.text, block.offset, block.p, block.raw))
     if (block.kind === 'ul' || block.kind === 'ol') return h(block.kind, { key }, block.items.map((item, i) =>
-      h('li', { key: 'i' + i }, inlineNodes(item.text, item.offset, item.p, item.raw))))
-    return h('p', { key }, inlineNodes(block.text, block.offset, block.p, block.raw))
+      h('li', { key: 'i' + i, className: citedClass(item.p).trim() || undefined }, inlineNodes(item.text, item.offset, item.p, item.raw))))
+    return h('p', { key, className: blockClass }, inlineNodes(block.text, block.offset, block.p, block.raw))
   })
+  /* 原文栏两种形态：PDF 原页面（图 + 坐标高亮）或 Markdown 文字。 */
+  const sourceBody = pdf && viewMode === 'page' && !pdfFailed
+    ? [
+        h('div', { key: 'nav', className: 'pw-tools pw-page-nav' },
+          h(Button, { size:'sm', disabled: pdfPage <= 1, onClick: () => { setPdfPage(pdfPage - 1); setHits(null) } }, '上一页'),
+          h('small', null, '第 ' + pdfPage + ' / ' + totalPages + ' 页'),
+          h(Button, { size:'sm', disabled: pdfPage >= totalPages, onClick: () => { setPdfPage(pdfPage + 1); setHits(null) } }, '下一页')),
+        h('div', { key:'page', ref: reader, className:'pw-pdf', tabIndex:0, 'aria-label':'文档原页面' },
+          h('div', { className:'pw-pdf-frame' },
+            h('img', {
+              src: '/parable-api/documents/' + row.id + '/page/' + pdfPage + '.png',
+              alt: '原文第 ' + pdfPage + ' 页',
+              onError: () => setPdfFailed(true),
+            }),
+            hits && hits.page === pdfPage && hits.rects.map((rect, index) => h('span', {
+              key: 'hit' + index, className: 'pw-pdf-hit',
+              style: { left: (rect.x * 100) + '%', top: (rect.y * 100) + '%', width: (rect.w * 100) + '%', height: (rect.h * 100) + '%' },
+            })))),
+      ]
+    : [
+        doc && doc.paragraphs.length > pageSize && h('div', { key:'tools', className:'pw-tools' },
+          h(Button, { size:'sm', disabled: page === 0, onClick: () => { setPage(page - 1); reader.current.scrollTop = 0 } }, '上一组'),
+          h('small', null, (page + 1) + ' / ' + Math.ceil(doc.paragraphs.length / pageSize)),
+          h(Button, { size:'sm', disabled: (page + 1) * pageSize >= doc.paragraphs.length, onClick: () => { setPage(page + 1); reader.current.scrollTop = 0 } }, '下一组')),
+        h('div', { key:'text', ref: reader, className:'pw-source-pane', tabIndex:0, 'aria-label':'文档原文' },
+          !doc && h('p', null, '正在读取原文…'),
+          doc && sourceNodes(sourceBlocks(pageLines, page * pageSize, { heuristic: !markdown, speakers }))),
+      ]
   return h('section', { className: 'pw-docs pw-fade' },
     h(PageHead, { eyebrow: 'Document', title: row.name, compact: true },
       h(Button, { onClick: onBack, size:'sm' }, '返回文档')),
@@ -1052,34 +1129,48 @@ function DocumentReader({ row, families, kinds, onRefresh, onImport, onBack, onT
       h('datalist', {id:'pw-kinds'}, kinds.map(k=>h('option',{key:k,value:k}))),
       h(Button,{size:'sm',disabled:saving || (row.family === family && row.kind === kind),onClick:()=>update('save')},'保存分类'),
       h(Button,{size:'sm',onClick:()=>onImport(row)},'导入为访谈记录'),
-      h(Button,{size:'sm',variant:'danger',onClick:()=>onTrash(row)},'删除')),
+      h(Button,{size:'sm',title:'按保存的原件重新抽取原文：PDF 的断行会接回段落，现有总结会清空',onClick:()=>setRetext(true)},'重新整理原文'),
+      h(Button,{size:'sm',variant:'danger',onClick:()=>onDelete(row)},'删除')),
     docError(error), error && !doc && h(Button,{onClick:()=>setReloadKey(k=>k+1)},'重新读取'),
     h('div', {className:'pw-doc-spread'},
-      h('section', {className:'pw-doc-panel'}, h('h3',null,'文档总结'),
+      h('section', {className:'pw-doc-panel'},
+        h('div', { className:'pw-doc-panel-head' },
+          h('h3', null, '文档总结'),
+          row.status === 'done' && h(Button, {
+            size:'sm', disabled:saving, title:'按当前规则重跑总结，会重新调用模型',
+            onClick:()=>update('analyze',{reanalyze:true}),
+          }, '重新分析')),
         row.status !== 'done' && h('p', {role:'status'}, row.error || docStatus[row.status]),
         ['pending','failed'].includes(row.status) && row.total > 0 && h('small', null,
           '已核对 ' + row.completed + ' / ' + row.total + ' 块' +
           (row.status === 'failed' && row.completed > 0 ? '，重试会复用已核对的部分。' : '')),
         ['idle','failed'].includes(row.status) && h(Button,{disabled:saving,onClick:()=>update('analyze')},row.status === 'idle' ? '生成总结' : '重试分析'),
         legacy && row.status === 'done' && h('div', { className:'pw-legacy' },
-          h('p', null, '这份总结生成于旧版本，出处还没有落到句末。'),
-          h(Button, { size:'sm', disabled:saving, onClick:()=>update('analyze',{reanalyze:true}) }, '重新分析')),
+          h('p', null, '这份总结生成于旧版本，出处还没有落到句末；点右上角「重新分析」按新规则重跑。')),
         numbered.map(section => h('article', { key: section.index },
           h('h4', null, section.title),
           h('p', null, legacy ? section.body : refs(section.body, section.citations)))),
         row.status === 'pending' && liveSummary?.draft && h('article',null,h('small',null,'正在生成 · 引文待核对'),
           h('p',{style:{whiteSpace:'pre-wrap'}},liveSummary.draft.replace(/\s*[\[【]\s*\d{1,3}\s*[\]】]/g,'')))),
-      h('section', {className:'pw-doc-panel'},h('h3',null,'原文'),
-        doc && doc.paragraphs.length > pageSize && h('div',{className:'pw-tools'},
-          h(Button,{size:'sm',disabled:page===0,onClick:()=>{setPage(page-1);reader.current.scrollTop=0}},'上一组'),
-          h('small',null,(page+1)+' / '+Math.ceil(doc.paragraphs.length/pageSize)),
-          h(Button,{size:'sm',disabled:(page+1)*pageSize>=doc.paragraphs.length,onClick:()=>{setPage(page+1);reader.current.scrollTop=0}},'下一组')),
-        h('div',{ref:reader,className:'pw-source-pane',tabIndex:0,'aria-label':'文档原文'},
-          !doc && h('p',null,'正在读取原文…'),
-          doc && sourceNodes(sourceBlocks(pageLines, page*pageSize, { heuristic: !markdown, speakers }))))))
+      h('section', {className:'pw-doc-panel'},
+        h('div', { className:'pw-doc-panel-head' },
+          h('h3', null, '原文'),
+          pdf && h('div', { className:'pw-tools' },
+            h(Button, { size:'sm', variant: viewMode === 'page' ? 'accent' : 'ghost', 'aria-pressed': viewMode === 'page', onClick:()=>{setViewMode('page')} }, '原页面'),
+            h(Button, { size:'sm', variant: viewMode === 'text' ? 'accent' : 'ghost', 'aria-pressed': viewMode === 'text', onClick:()=>{setViewMode('text')} }, '文字'))),
+        sourceBody)),
+    h(ConfirmDialog, {
+      open: retext,
+      title: '重新整理原文？',
+      body: `按保存的原件重新抽取「${row.name}」：PDF 的断行会接回段落。现有总结会清空，需要重新生成。`,
+      confirmLabel: '重新整理',
+      busy: retexting,
+      onCancel: () => setRetext(false),
+      onConfirm: retextSource,
+    }))
 }
 
-function Documents({ onImport, onTrash, onBin, revision }) {
+function Documents({ onImport, onDelete, revision }) {
   const {rows, reload, loading, error} = useDocuments(revision)
   const [selected, setSelected] = useState('')
   const [query, setQuery] = useState('')
@@ -1104,14 +1195,13 @@ function Documents({ onImport, onTrash, onBin, revision }) {
     }
     setUploading(false)
   }
-  if (current) return h(DocumentReader,{key:current.id,row:current,families,kinds:[...new Set([...contentKinds,...kinds])],onRefresh:reload,onImport,onTrash,onBack:()=>setSelected('')})
+  if (current) return h(DocumentReader,{key:current.id,row:current,families,kinds:[...new Set([...contentKinds,...kinds])],onRefresh:reload,onImport,onDelete,onBack:()=>setSelected('')})
   const filter = (label,value,set,values,formatLabel = s=>s) => docField(label,h('select',{'aria-label':label,value,onChange:e=>set(e.target.value)},
     h('option',{value:'*'},'全部'),values.map(k=>h('option',{value:k,key:k},formatLabel(k) || '未分类'))))
   const filtered = rows.filter(row => matchingName(row.name,query) && (family === '*' || row.family === family)
     && (kind === '*' || row.kind === kind) && (format === '*' || row.format === format))
   return h('section',{className:'pw-docs pw-fade'},
     h(PageHead, { eyebrow:'Archive', title:'文档' },
-      h(Button,{size:'sm',onClick:onBin},'回收站'),
       h(Button,{size:'sm',variant:'primary',disabled:uploading,onClick:()=>picker.current.click()},uploading?'正在上传…':'上传文档'),
       h('input',{ref:picker,type:'file',multiple:true,hidden:true,accept:'.docx,.pdf,.md,.markdown,.txt',onChange:e=>{const files=Array.from(e.target.files);e.target.value='';void upload(files)}})),
     h(OrnamentRule, { style: { margin: '16px 0 20px' } }),
@@ -1122,7 +1212,7 @@ function Documents({ onImport, onTrash, onBin, revision }) {
     h('div',{className:'pw-doc-list'},filtered.map(row=>h('div',{key:row.id,className:'pw-doc-item'},
       h('button',{className:'pw-doc-row',type:'button',onClick:()=>setSelected(row.id)},
         h('strong',null,row.name),h('span',null,[row.family || '未归档家族',row.kind || '未分类',formatName(row.format)].join(' · ')),h('small',null,docStatus[row.status])),
-      h(Button,{size:'sm',variant:'danger',title:'删除 '+row.name,onClick:()=>onTrash(row)},'删除')))),
+      h(Button,{size:'sm',variant:'danger',title:'删除 '+row.name,onClick:()=>onDelete(row)},'删除')))),
     !filtered.length && !error && h('p',null,loading?'正在读取文档…':rows.length?'没有符合条件的文档。':'文档库中还没有文件。'))
 }
 
@@ -2358,67 +2448,6 @@ function Conversation({ interview, preview, animation, busy, running, onAnswer, 
  * ------------------------------------------------------------------ */
 
 /** 一个弹窗只处理当前页面的条目。恢复使用原编号，关联访谈继续通过原来的出处打开。 */
-function RecycleDialog({ type, item, onClose, onChanged }) {
-  const [rows, setRows] = useState(null)
-  const [working, setWorking] = useState(false)
-  const [error, setError] = useState('')
-  const [revision, setRevision] = useState(0)
-  const pending = useRef(false)
-  const panel = useRef(null)
-  const noun = type === 'documents' ? '文档' : '记录'
-  const title = item ? '移入回收站？' : noun + '回收站'
-  useEffect(() => {
-    const trigger = document.activeElement
-    panel.current?.focus()
-    return () => { if (trigger?.isConnected) trigger.focus() }
-  }, [])
-  useEffect(() => {
-    if (item) return
-    let active = true
-    api('/trash/' + type).then(data => {
-      if (active) { setRows(data); setError('') }
-    }).catch(err => { if (active) setError(err.message) })
-    return () => { active = false }
-  }, [type, item, revision])
-
-  async function change(row, deleted) {
-    if (pending.current) return
-    pending.current = true
-    setWorking(true); setError('')
-    try {
-      await api('/' + type + '/' + row.id + (deleted ? '' : '/restore'), { method: deleted ? 'DELETE' : 'POST' })
-      if (!deleted) setRows(list => list.filter(r => r.id !== row.id))
-      await onChanged(type, row, deleted)
-      if (deleted) onClose()
-    } catch (err) { setError(err.message) }
-    finally { pending.current = false; setWorking(false) }
-  }
-  const close = () => { if (!pending.current) onClose() }
-  function keydown(event) {
-    if (event.key === 'Escape') { event.stopPropagation(); close() }
-    if (event.key !== 'Tab') return
-    const buttons = [...panel.current.querySelectorAll('button:enabled')]
-    if (!buttons.length) { event.preventDefault(); return }
-    if (event.shiftKey && [buttons[0], panel.current].includes(document.activeElement)) { event.preventDefault(); buttons.at(-1).focus() }
-    if (!event.shiftKey && document.activeElement === buttons.at(-1)) { event.preventDefault(); buttons[0].focus() }
-  }
-  return h(Overlay,{className:'pw-overlay',onClick:e=>{if(e.target===e.currentTarget)close()}},
-    h('section',{className:'pw-dialog pw-bin',role:'dialog','aria-modal':true,'aria-label':title,ref:panel,tabIndex:-1,onKeyDown:keydown},
-      h('h3',null,title),
-      item ? h('p',null,'「'+(item.name || item.title)+'」将从'+noun+'列表移除，可在回收站恢复。')
-        : h('div',{className:'pw-bin-list'},
-          rows === null && !error && h('p',null,'正在读取…'),
-          rows?.length === 0 && h('p',null,'回收站是空的。'),
-          rows?.map(row=>h('div',{key:row.id,className:'pw-bin-row'},
-            h('div',null,h('strong',null,row.name),h('small',null,'移入于 '+new Date(row.deletedAt).toLocaleString('zh-CN'))),
-            h(Button,{size:'sm',disabled:working,onClick:()=>change(row,false)},'恢复')))),
-      docError(error),
-      h('div',{className:'pw-bin-actions'},
-        error && rows === null && !item && h(Button,{onClick:()=>setRevision(n=>n+1)},'重新读取'),
-        h(Button,{disabled:working,onClick:close},item?'取消':'关闭'),
-        item && h(Button,{variant:'danger',disabled:working,onClick:()=>change(item,true)},working?'正在移入…':'移入回收站'))))
-}
-
 function ConfirmDialog({ open, title, body, confirmLabel = '确认', busy, onCancel, onConfirm }) {
   if (!open) return null
   return h(Overlay, { className: 'pw-overlay', onClick: (event) => { if (event.target === event.currentTarget) onCancel() } },
@@ -2433,7 +2462,7 @@ function ConfirmDialog({ open, title, body, confirmLabel = '确认', busy, onCan
   )
 }
 
-function Records({ interviews, folders, onTrash, onBin, onOpen, onExport, onEnd, onSummary, onMove, onCreateFolder, onDeleteFolder }) {
+function Records({ interviews, folders, onDelete, onOpen, onExport, onEnd, onSummary, onMove, onCreateFolder, onDeleteFolder }) {
   const [collapsed, setCollapsed] = useState(false)
   const [filter, setFilter] = useState('all')
   const [creating, setCreating] = useState(false)
@@ -2465,7 +2494,6 @@ function Records({ interviews, folders, onTrash, onBin, onOpen, onExport, onEnd,
   }
 
   const header = h(PageHead, { eyebrow: 'Archive', title: '访谈记录' },
-    h(Button,{size:'sm',onClick:onBin},'回收站'),
     h('span', { className: 'pw-page-meta' }, `共 ${interviews.length} 场`),
   )
 
@@ -2598,7 +2626,7 @@ function Records({ interviews, folders, onTrash, onBin, onOpen, onExport, onEnd,
         onClick: () => onSummary?.(item.id),
       }, '总结'),
       h(Button, { size: 'sm', variant: 'accent', onClick: () => onOpen(item.id) }, '打开 ↗'),
-      h(Button, { size: 'sm', variant: 'danger', title: '删除 '+item.title, onClick: () => onTrash(item) }, '删除'),
+      h(Button, { size: 'sm', variant: 'danger', title: '删除 '+item.title, onClick: () => onDelete(item) }, '删除'),
     ))
     : h('div', { style: { textAlign: 'center', padding: '48px 0', fontFamily: T.sans, fontSize: 13, color: T.faint } }, '这个文件夹里还没有记录。')
 
@@ -3493,7 +3521,8 @@ function WorkbenchPage() {
   const epochRef = useRef(0)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
-  const [recycle, setRecycle] = useState(null)
+  const [pendingDelete, setPendingDelete] = useState(null)
+  const [deleting, setDeleting] = useState(false)
   const [docRevision, setDocRevision] = useState(0)
   const [pendingEnd, setPendingEnd] = useState(null)
   const [summaryBusy, setSummaryBusy] = useState(false)
@@ -3544,6 +3573,29 @@ function WorkbenchPage() {
   }, [])
 
   useEffect(() => { refresh() }, [refresh])
+
+  /* 取消回收站：删除不可恢复，先确认再一次删掉。 */
+  async function confirmDelete() {
+    const target = pendingDelete
+    if (!target || deleting) return
+    setDeleting(true); setError('')
+    try {
+      await api('/' + target.type + '/' + target.item.id, { method: 'DELETE' })
+      if (target.type === 'documents') setDocRevision(n => n + 1)
+      else {
+        if (currentRef.current?.id === target.item.id) {
+          epochRef.current++
+          stopRef.current = true
+          currentRef.current = null
+          setCurrent(null)
+        }
+        await refresh()
+      }
+      setPendingDelete(null)
+      setNotice('「' + (target.item.name || target.item.title) + '」已删除。')
+    } catch (err) { setError(err.message) }
+    finally { setDeleting(false) }
+  }
 
   useEffect(() => {
     if (!notice) return undefined
@@ -3821,10 +3873,10 @@ function WorkbenchPage() {
       : h('div', { style: { color: T.muted, fontFamily: T.sans, fontSize: 13 } }, '正在读取配置…')
   } else if (tab === 'documents') {
     body = h(Documents, { onImport: setImportOpen, revision:docRevision,
-      onTrash:item=>setRecycle({type:'documents',item}), onBin:()=>setRecycle({type:'documents'}) })
+      onDelete:item=>setPendingDelete({type:'documents',item}) })
   } else if (tab === 'records') {
     body = h(Records, {
-      onTrash:item=>setRecycle({type:'interviews',item}), onBin:()=>setRecycle({type:'interviews'}),
+      onDelete:item=>setPendingDelete({type:'interviews',item}),
       interviews,
       folders,
       onOpen: openRecord,
@@ -3870,20 +3922,19 @@ function WorkbenchPage() {
       action: error ? { label: '刷新', onClick: () => { refresh() } } : undefined,
       onClose: () => { setError(''); setNotice('') },
     }),
-    recycle && h(RecycleDialog, { ...recycle, onClose:()=>setRecycle(null), onChanged:async (type, row, deleted)=>{
-      if (type === 'documents') setDocRevision(n=>n+1)
-      else {
-        if (deleted && currentRef.current?.id === row.id) {
-          // 禁止正在返回的旧轮次把刚移入回收站的记录重新显示在访谈页。
-          epochRef.current++
-          stopRef.current = true
-          currentRef.current = null
-          setCurrent(null)
-        }
-        await refresh()
-      }
-      setNotice('「' + (row.name || row.title) + '」' + (deleted ? '已移入回收站。' : '已恢复。'))
-    }}),
+    h(ConfirmDialog, {
+      open: Boolean(pendingDelete),
+      title: pendingDelete?.type === 'documents' ? '删除这份文档？' : '删除这条记录？',
+      body: pendingDelete
+        ? `「${pendingDelete.item.name || pendingDelete.item.title}」删除后不可恢复，` + (pendingDelete.type === 'documents'
+          ? '原件、原文和总结一并删除。'
+          : '这场访谈的问答、总结与导入的原件一并删除。')
+        : '',
+      confirmLabel: '删除',
+      busy: deleting,
+      onCancel: () => setPendingDelete(null),
+      onConfirm: confirmDelete,
+    }),
     h(ConfirmDialog, {
       open: Boolean(pendingEnd),
       title: '结束这场访谈？',

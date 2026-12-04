@@ -6,6 +6,24 @@
 
 Upload source files under Documents to review summaries with citations. When starting a human interview, select References (引用文件) to bring in the files or past interviews for this session. The AI hosts the interview: it opens from a point in the selected sources and follows up from what the respondent says. Enable the voice-input plugin and prepare the SenseVoice model; transcription goes into a draft you can polish or restore.
 
+## 0.7.20 · PDF 按原版式显示与高亮
+
+PDF 的原文栏改为原页面：逐页渲染成图片、可翻页，点总结里的 `[n]` 会跳到引文所在页并在页面上叠高亮；对带文字层的 PDF 用字符框定位，跨行引文分成多块。没有文字层或渲染失败时自动回落到文字版，其他格式仍用文字版。
+
+PDFs now open on their original pages: each page is rendered to an image with paging, and selecting `[n]` jumps to the cited page and highlights the passage in place. Positions come from the text layer's character boxes, so wrapped quotes highlight as several blocks. Files without a text layer, or pages that fail to render, fall back to the text view; other formats keep the text view.
+
+## 0.7.19 · PDF 断行接回段落
+
+PDF 的文字层按排版行返回，入库时先接回逻辑段落：句末标点收段，标题、页眉信息与发言行各自独立，其余行接回上一段；英文软连字符断词按拼写接回。已入库的文档可在详情页点「重新整理原文」，按原件重抽并重排，总结会回到「待分析」。
+
+PDF text layers arrive as layout lines. Uploads now reflow them into paragraphs: lines end at sentence punctuation, while headings, header metadata and speaker turns stay separate and other lines are joined to the previous paragraph; soft-hyphenated words are rejoined. Existing documents can be re-extracted from the original with Reparse text, which resets the summary to pending.
+
+## 0.7.18 · 取消回收站
+
+「文档」和「记录」不再有回收站。点「删除」确认一次即永久删除：文档会连同原件、原文和总结一起删除，记录会连同导入的原件一起删除，都无法恢复。
+
+There is no recycle bin any more. Confirming Delete discards the item for good: a document is removed together with its original file, extracted text and summary; a record is removed together with its imported original.
+
 ## 0.7.9 · 访谈改为单一 AI 主持
 
 新建真人访谈只保留 AI 主持；原来的「当事人与 AI 对话 / 律师主持 · AI 辅助」选择、律师现场面板、主持交接与现场追问建议一并移除。「用已有资料开始访谈」勾选框改为「引用文件」按钮，点开后仍从「选择文件」和「选择已有记录」多选本次要用的材料。
@@ -19,7 +37,7 @@ Human interviews now use a single AI host. The host selector, the in-session law
 When starting an interview, the workbench first checks completed document summaries and verifies their citations against the source text. If all selected documents qualify, it assembles one brief point per document and opens with a question based on an existing topic, with no model call during startup. For interview records, unfinished summaries or invalid citations, progress identifies the source and chunk being checked. The conversation shows the full timeline and reply box. Open the collapsible briefing from the interview header to view highlighted source passages. Closing it restores the full conversation width and keeps the selected citation available when reopened.
 
 
-## 0.5.0 · 回收站
+## 0.5.0 · 回收站（0.7.18 起取消）
 
 在「文档」或「记录」列表点击「删除」，确认后该项移入本页的「回收站」。打开回收站，点击「恢复」，即可用原来的编号再次打开。记录支持导入、真人和模拟访谈，也包括进行中的访谈。删除只作用于选中项；其他记录及旧访谈已保存的引文仍可查阅。回收项会从新访谈的资料选择器中隐藏。
 

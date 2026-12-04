@@ -1,10 +1,12 @@
 /** 档案索引、用户填写的分类和模型结果分别保存，后台总结与用户编辑可同时完成。 */
-import { readdir, readFile, mkdir, stat } from 'node:fs/promises'
+import { readdir, readFile, mkdir, stat, rm } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { basename, extname, join } from 'node:path'
 import { askModel, documentChunks, invalid, jsonReply, sourceText, uploadSource } from './materials.js'
+import { extractDocument } from './document-text.js'
+import { locateQuote, pagePng } from './pdf-view.js'
 import { withInterviewLock } from './interview.js'
-import { isTrashed, requireActive, setTrashed, trashedIds, readInterview, writeJson } from './store.js'
+import { readInterview, writeJson } from './store.js'
 
 const isId = value => /^[a-f0-9]{64}$/.test(value)
 const names = path => readdir(path).catch(error => { if (error.code === 'ENOENT') return []; throw error })
@@ -14,7 +16,7 @@ const json = async (path, fallback) => {
 }
 const classification = value => String(value ?? '').trim().slice(0, 80)
 
-const instruction = '按这一部分原文的内容写中文文档总结。返回 JSON 对象 {"sections":[{"title":"具体主题","body":"一至三句概括，明确谁说了什么；每处受引文支持的句子末尾用 [序号] 标注，序号对应该小节 citations 的第几条","citations":[{"p":整数段号,"quote":"该段内连续、逐字的短引文"}]}]}。每块一到三个小节。每节的事实都要有引文支持，可引用多段；保留否定、例外与归属。序号只用于标注出处，不要在正文里另写解释。'
+const instruction = '按这一部分原文的内容写中文文档总结。返回 JSON 对象 {"sections":[{"title":"具体主题","body":"一至三句概括，明确谁说了什么；每处事实标一个 [序号]，序号是本小节 citations 的第几条","citations":[{"p":起始段号,"to":结束段号,"quote":"起始段内连续、逐字的短引文"}]}]}。每块一到三个小节。写正文时先看这条事实在原文里覆盖哪一段连续内容：连续就只标一个序号，标在这段话的末尾；中间隔开或换成另一处原文，才另起一个序号。对应的 citations 也照此写：连续多段支持同一处事实时只写一条引文，用 p 到 to 覆盖这段连续原文（同一段时 to 与 p 相同），不要每句、每段各写一条。每节的事实都要有引文支持；保留否定、例外与归属。序号只用于标注出处，不要在正文里另写解释。'
 
 /**
  * 正文里的 [n] 指向本小节第 n 条引文。取出句子位置后把标记从正文删掉：存档只保留干净正文，
@@ -46,7 +48,10 @@ function verifySections(reply, chunk) {
     const citations = section.citations.map(citation => {
       const line = chunk.find(row => row.p === citation?.p && citation.quote?.trim?.() && row.text.includes(citation.quote))
       if (!line) throw invalid('引文与原文不符，请重试分析', 502)
-      return { p: line.p, quote: citation.quote, offset: line.offset + line.text.indexOf(citation.quote) }
+      // 一条引文可以覆盖起始段到结束段的连续原文；越界或倒序的 to 收回到起始段。
+      const last = chunk[chunk.length - 1]?.p ?? line.p
+      const to = Number.isInteger(citation.to) && citation.to > line.p ? Math.min(citation.to, last) : line.p
+      return { p: line.p, to, quote: citation.quote, offset: line.offset + line.text.indexOf(citation.quote) }
     })
     const { text, at } = takeMarks(section.body, citations.length)
     if (!text) throw invalid('总结小节缺少正文或出处', 502)
@@ -136,11 +141,10 @@ export function documentArchive(ctx, store) {
   function ready() {
     return initializing ??= migrate().catch(error => { initializing = null; throw error })
   }
-  async function entry(id, includeTrashed = false) {
+  async function entry(id) {
     if (!isId(id)) throw invalid('无效的文档编号')
     const doc = await json(file(id, 'document'))
     if (!doc) throw invalid('找不到该文档', 404)
-    if (!includeTrashed) await requireActive(store, 'documents', id)
     return doc
   }
   // 每次只向宿主提交一个档案任务。同一文件的并发上传或重试共用同一个任务。
@@ -148,7 +152,7 @@ export function documentArchive(ctx, store) {
     if (jobs.has(id)) return
     queue = queue.then(async () => {
       // 列表轮询可能刚好读到旧的 pending。只有磁盘上仍待处理的任务才会发起模型请求。
-      if ((await json(file(id, 'summary')))?.status !== 'pending' || await isTrashed(store, 'documents', id)) return
+      if ((await json(file(id, 'summary')))?.status !== 'pending') return
       let completed = 0, total = 0
       try {
         const { text } = await sourceText(store, { id })
@@ -160,8 +164,7 @@ export function documentArchive(ctx, store) {
         await writeJson(file(id, 'summary'), { status: 'pending', completed, total })
         const sections = []
         for (const paragraphs of chunks) {
-          // 已经发出的模型调用可保存校验结果；后续块等文档恢复后继续。
-          if (await isTrashed(store, 'documents', id)) return
+          // 已经发出的模型调用可保存校验结果；后续块按顺序继续。
           // 原文、提示或模型发生变化时使用新的缓存。只有通过逐字校验的完整小节才会落盘。
           const key = createHash('sha256').update(JSON.stringify([instruction, selection.provider, selection.model, paragraphs])).digest('hex')
           const checkpoint = join(cacheDir, key + '.json')
@@ -195,31 +198,52 @@ export function documentArchive(ctx, store) {
     async list() {
       await ready()
       const rows = []
-      const hidden = await trashedIds(store, 'documents')
       for (const id of (await names(base)).filter(isId)) {
-        if (hidden.has(id)) continue
         const doc = await json(file(id, 'document'))
         if (doc) rows.push(await row(doc))
       }
       return rows.sort((a,b) => b.uploadedAt.localeCompare(a.uploadedAt))
     },
-    async trash(id, deleted) {
-      const doc = await entry(id, true)
-      const result = await setTrashed(store, 'documents', id, doc.name, deleted)
-      if (!deleted) {
-        // 恢复可能正好发生在上一任务决定暂停、但尚未从 jobs 移除的瞬间。
-        // 等它释放后重新检查磁盘状态，完成的总结不会再调用模型。
-        const previous = jobs.get(id)
-        if (previous) void previous.then(() => schedule(id))
-        else await row(doc)
-      }
-      return result
+    /** 取消回收站：删除即销毁原件、原文、总结与分类，不做软删除。 */
+    async remove(id) {
+      const doc = await entry(id)
+      await withInterviewLock(file(id, 'document'), () => rm(join(base, id), { recursive: true, force: true }))
+      jobs.delete(id); previews.delete(id); watchers.delete(id)
+      return { id, name: doc.name, removed: true }
+    },
+    /** PDF 原页面：按页渲染成 PNG，供原文栏显示原版式。 */
+    async page(id, pageNumber) {
+      const doc = await entry(id)
+      if (doc.format !== 'pdf') throw invalid('只有 PDF 能显示原页面', 400)
+      return pagePng(store, id, pageNumber)
+    },
+    /** 按引文在 PDF 文字层里定位，返回归一化矩形。 */
+    async locate(id, quote, pageNumber) {
+      const doc = await entry(id)
+      if (doc.format !== 'pdf') throw invalid('只有 PDF 能按页面定位', 400)
+      return locateQuote(store, id, quote, pageNumber)
     },
     async upload(name, bytes) {
       await ready()
       const source = await uploadSource(store, name, bytes)
       await withInterviewLock(file(source.id, 'document'), () => register(source, new Date().toISOString(), 'pending'))
       return this.analyze(source.id)
+    },
+    /** 按保存的原件重抽原文：修正 PDF 的断行后重新接段。段落号会变，所以总结回到待分析。 */
+    async retext(id) {
+      const doc = await entry(id)
+      const dir = join(base, id)
+      const original = (await readdir(dir).catch(() => [])).find(name => name.startsWith('original.'))
+      if (!original) throw invalid('这份文档没有保存原件，请重新上传', 400)
+      const { text, pages } = await extractDocument(await readFile(join(dir, original)), doc.name)
+      await withInterviewLock(file(id, 'document'), async () => {
+        await writeJson(file(id, 'source'), { name: doc.name, text, pages })
+        await rm(join(dir, 'summary-chunks'), { recursive: true, force: true })
+        await rm(file(id, 'sections'), { force: true })
+        await writeJson(file(id, 'summary'), { status: 'idle', completed: 0, total: 0 })
+      })
+      jobs.delete(id); previews.delete(id)
+      return row(doc)
     },
     async analyze(id, reanalyze = false) {
       const doc = await entry(id)
