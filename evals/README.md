@@ -1,5 +1,9 @@
 # evals
 
+**0.8.0 电话语音访谈回归**　运行 `node evals/voice-call-smoke.mjs` 验证双层端点检测（长辈 5–10 秒思考停顿保护与语义闭合）、流式首句分句规则、边说边后台 WAV 分片暂存、噪音过滤、可插拔云端 ASR 转写兼容层、刷新恢复、Barge-in 语音打断取消未完成生成并合并追补发言与原声、HTTP Range 原声回放、删除访谈同步清理原声与草稿，以及本机中文语音合成。
+
+**0.8.0 phone interview regression**　Run `node evals/voice-call-smoke.mjs` to check dual-layer turn detection (5–10 s thinking-pause protection vs. semantic completion), streaming sentence-first splitting, background WAV segment staging, noise filtering, pluggable cloud ASR fallback, refresh recovery, barge-in cancellation with respondent turn/audio merging, HTTP Range playback, voice asset cleanup on delete, and TTS synthesis.
+
 **0.7.2 回归**　`node evals/voice-route.mjs` 检查两个主持模式共用的本地 SenseVoice 接口、身份校验和录音上限。`node evals/streamed-question.mjs` 检查普通访谈只调用一次模型、沿用既有输出顺序、流式预览不含内部标记，以及完成后保存。
 
 **0.7.2 regression**　Run `node evals/voice-route.mjs` for the shared SenseVoice route, authentication and audio limit. Run `node evals/streamed-question.mjs` for a single model call, the existing output order, private-marker suppression and the saved result.

@@ -11,7 +11,7 @@ let createPortal = null
 try { createPortal = require('react-dom').createPortal ?? null } catch { /* 老宿主没有 react-dom */ }
 
 /** 与 package.json / lib/index.js 保持一致；用于发现“页面新、服务端旧”。 */
-const CLIENT_VERSION = '0.7.20'
+const CLIENT_VERSION = '0.8.0'
 
 /* ------------------------------------------------------------------ *
  * 设计令牌
@@ -584,6 +584,91 @@ const CSS = `
   .pw-branch { grid-template-columns: minmax(0, 1fr); gap: 10px; padding-top: 0; }
   .pw-branch::before, .pw-branch::after, .pw-method::before { display: none; }
   .pw-rules { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+}
+/* ---- 电话语音访谈与原声回放 ---- */
+.pw-call-dock {
+  background: #ffffff;
+  border: 1px solid #d9bec3;
+  border-radius: 14px;
+  padding: 11px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-shadow: 0 14px 32px -24px rgba(94, 32, 41, .38);
+}
+.pw-call-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.pw-call-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.pw-call-orb {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: #7d303b;
+  transition: transform .12s ease, background .2s ease, box-shadow .2s ease;
+}
+.pw-call-orb.is-listening {
+  background: #2f6b4f;
+  box-shadow: 0 0 0 calc(3px + var(--pw-mic-level, 0) * 10px) rgba(47, 107, 79, .18);
+}
+.pw-call-orb.is-thinking-pause {
+  background: #8a6418;
+  animation: pwPulse 2.2s ease-in-out infinite;
+}
+.pw-call-orb.is-speaking, .pw-call-orb.is-generating {
+  background: #7d303b;
+  animation: pwPulse 1.3s ease-in-out infinite;
+}
+.pw-call-orb.is-paused {
+  background: #8b9199;
+}
+.pw-call-progress {
+  height: 4px;
+  width: 100%;
+  background: #eceef0;
+  border-radius: 999px;
+  overflow: hidden;
+}
+.pw-call-progress-bar {
+  height: 100%;
+  background: linear-gradient(90deg, #bc858f, #7d303b);
+  transition: width .15s linear;
+}
+.pw-call-transcript {
+  width: 100%;
+  font-family: ${T.sans};
+  font-size: 14px;
+  line-height: 1.65;
+  color: ${T.ink};
+  background: #fafafb;
+  border: 1px solid ${T.line};
+  border-radius: 10px;
+  padding: 7px 11px;
+  resize: vertical;
+}
+.pw-audio-bar {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px dashed ${T.lineSoft};
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.pw-audio-bar audio {
+  height: 30px;
+  max-width: min(320px, 100%);
 }
 `
 
@@ -1276,8 +1361,8 @@ async function requestStream(path, init, onEvent) {
   } finally { await reader.cancel().catch(()=>{}); reader.releaseLock() }
 }
 
-function generate(path, body, onText) {
-  return requestStream(path, {method:'POST', body:JSON.stringify(body)},
+function generate(path, body, onText, signal) {
+  return requestStream(path, {method:'POST', body:JSON.stringify(body), signal},
     event => { if (event.stage === 'preview') onText(event.value) })
 }
 
@@ -1336,13 +1421,13 @@ function InterviewLanding({ onStart, busy, respondents, interviews }) {
   }
 
   /* 引用资料和直接开场共用这一个按钮，位置不随面板开合移动。 */
-  const start = () => {
+  const start = (autoCall = false) => {
     if (mode === 'human' && sources.length) {
       setProgress(null)
-      onStart({ title, mode:'human', sources: sources.map(({id,archive,kind}) => ({id,archive,kind,access:'use'})) }, setProgress)
+      onStart({ title, mode:'human', autoCall: Boolean(autoCall), sources: sources.map(({id,archive,kind}) => ({id,archive,kind,access:'use'})) }, setProgress)
       return
     }
-    onStart({ title, mode, respondentId })
+    onStart({ title, mode, respondentId, autoCall: mode === 'human' && Boolean(autoCall) })
   }
   const startingWithSources = mode === 'human' && sources.length > 0 && busy
   /* 展开面板却没选资料时按钮置灰：此时没有资料可带，也避免误开一场空访谈。 */
@@ -1490,13 +1575,19 @@ function InterviewLanding({ onStart, busy, respondents, interviews }) {
               ? { background: T.accentWash, color: T.accentDeep, borderColor: '#bc858f' }
               : { background: T.card, color: T.accent, borderColor: '#bc858f' },
           }, sources.length ? `引用文件（${sources.length}）` : '引用文件'),
-          h(Button, {
-            variant: 'primary', disabled: busy || missingSources, onClick: start,
-            // 模拟访谈不显示模型路由；开始按钮始终靠右，与真人访谈位置一致。
-            style: { marginLeft: 'auto' },
-            title: missingSources ? '先选择要引用的文件或记录' : undefined,
-          },
-            startingWithSources ? '正在准备访谈…' : busy ? '正在创建…' : '开始访谈', h('span', { 'aria-hidden': true }, '↗')),
+          h('div', { style: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
+            mode === 'human' && h(Button, {
+              variant: 'accent',
+              disabled: busy || missingSources,
+              title: missingSources ? '先选择要引用的文件或记录' : '创建访谈并直接进入免手点电话语音模式',
+              onClick: () => start(true),
+            }, '电话访谈 ↗'),
+            h(Button, {
+              variant: 'primary', disabled: busy || missingSources, onClick: () => start(false),
+              title: missingSources ? '先选择要引用的文件或记录' : undefined,
+            },
+              startingWithSources ? '正在准备访谈…' : busy ? '正在创建…' : '开始访谈', h('span', { 'aria-hidden': true }, '↗')),
+          ),
         ),
         startingWithSources && h('p', { role:'status', className:'pw-doc-hint' }, preparationProgress(progress)),
         startingWithSources && progress?.stage === 'brief' && progress.text && h('p', { style:{ whiteSpace:'pre-wrap' } }, progress.text),
@@ -1511,7 +1602,7 @@ function InterviewLanding({ onStart, busy, respondents, interviews }) {
   )
 }
 
-function MessageBubble({ message, animate, streaming, index, questionNo, respondentName }) {
+function MessageBubble({ interviewId, message, animate, streaming, index, questionNo, respondentName }) {
   const text = message.content
   const [visible, setVisible] = useState(0)
   const [skip, setSkip] = useState(() => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false)
@@ -1555,7 +1646,10 @@ function MessageBubble({ message, animate, streaming, index, questionNo, respond
           whiteSpace: 'pre-wrap', wordBreak: 'break-word',
         },
       }, revealing ? text.slice(0,visible) : text,
-      (revealing || streaming) ? h('span', {className:'pw-caret','aria-hidden':true}) : null),
+      (revealing || streaming) ? h('span', {className:'pw-caret','aria-hidden':true}) : null,
+      interviewId && message.audio?.id
+        ? h(AudioReplayBar, { interviewId, audio: message.audio })
+        : null),
       message.visionStale === true
         ? h('p', {style:{fontSize:12,color:T.inkSoft}}, '本轮愿景状态未更新，访谈正文已保存。')
         : null,
@@ -1919,6 +2013,1003 @@ function LocalVoiceButton({voice, disabled, label = '语音输入'}) {
   }, listening ? '停止并转写' : voicePhase === 'starting' ? '准备录音…' : voicePhase === 'finishing' ? '转写中…' : label)
 }
 
+/* ------------------------------------------------------------------ *
+ * 电话语音访谈（流式首句播报 · 5–10s 回忆停顿保护 · 防回声打断 · 原声归档）
+ * ------------------------------------------------------------------ */
+
+const CALL_EOU_DEFAULTS = {
+  segmentSilenceMs: 950,
+  completeSilenceMs: 2600,
+  thinkingSilenceMs: 9500,
+  graceMs: 1400,
+  bargeInHoldMs: 580,
+  headsetBargeInHoldMs: 320,
+  generatingBargeInHoldMs: 760,
+  echoGuardWindowMs: 550,
+}
+
+const CALL_EXPLICIT_FINISH = /(?:我说完了|就说这么多|大概就是这样|基本上就是这样|没有别的了|就这些吧?|你继续问吧?|问下一个吧?|下一个问题)[。！？!?.…\s]*$/
+const CALL_SHORT_COMPLETE = /^(?:对|是的|对的|没错|好|好的|可以|可以的|行|没问题|没有|没有了|不清楚|记不清了|不记得了|忘了|算了|不想谈|先跳过)[呀啊吧呢啦嘛。！？!?.…\s]*$/
+const CALL_OPEN_PUNCT = /[，、：；——…~,\-:;]$|\.{2,}$/
+const CALL_TRAILING_FILLER = /(?:嗯+|啊+|呃+|哦+|唉+|诶+|那个|这个|就是|就是说|怎么说呢?|怎么讲呢?|其实|说白了|坦白讲|老实说|说实话|你想想?)$/
+const CALL_TRAILING_CONJ = /(?:因为|所以|但是|可是|不过|然而|而且|并且|或者|还是|如果|要是|假如|既然|虽然|尽管|哪怕|只要|只有|除非|不论|不管|后来|当时|那时候|那一年|当年|起初|一开始|结果|首先|第一|第二|第三|一方面|另一方面|比如|例如|就像|包括)$/
+const CALL_TRAILING_DANGLING = /(?:地|得|着|把|被|给|在|向|往|从|对于|关于|按照|根据|跟|和|与|同|让|叫|使|觉得|认为|希望|担心|害怕|记得|想起|想到|决定|打算|准备|开始|继续)$/
+
+function formatAudioDuration(ms) {
+  const totalSec = Math.max(1, Math.round((Number(ms) || 0) / 1000))
+  const min = Math.floor(totalSec / 60)
+  const sec = totalSec % 60
+  return `${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
+}
+
+function countClientContentChars(text) {
+  return (String(text ?? '').match(/[\u4e00-\u9fffA-Za-z0-9]/g) ?? []).length
+}
+
+function splitClientSentences(rawText, flushAll = false) {
+  const source = String(rawText ?? '')
+  if (!source.trim()) return { sentences: [], consumedLength: 0 }
+  const re = /[^。！？!?\n]*[。！？!?\n]+/g
+  const sentences = []
+  let carry = ''
+  let consumedLength = 0
+  let match
+
+  while ((match = re.exec(source)) !== null) {
+    const piece = carry + match[0]
+    const endPos = match.index + match[0].length
+    if (countClientContentChars(piece) >= 8) {
+      sentences.push(piece.trim())
+      carry = ''
+      consumedLength = endPos
+    } else {
+      carry = piece
+    }
+  }
+
+  if (flushAll) {
+    const rest = source.slice(consumedLength).trim()
+    if (rest) {
+      if (sentences.length > 0 && countClientContentChars(rest) < 4) {
+        sentences[sentences.length - 1] = `${sentences[sentences.length - 1]} ${rest}`.trim()
+      } else {
+        sentences.push(rest)
+      }
+    }
+    consumedLength = source.length
+  }
+
+  return { sentences: sentences.filter(Boolean), consumedLength }
+}
+
+function AudioReplayBar({ interviewId, audio }) {
+  if (!interviewId || !audio?.id) return null
+  const src = `/parable-api/interviews/${encodeURIComponent(interviewId)}/audio/${encodeURIComponent(audio.id)}`
+  return h('div', { className: 'pw-audio-bar' },
+    h('span', {
+      style: { fontFamily: T.sans, fontSize: 11.5, color: T.accentDeep, fontWeight: 500 },
+    }, `原声录音 · ${formatAudioDuration(audio.durationMs)}${audio.segments > 1 ? `（${audio.segments} 段连录）` : ''}`),
+    h('audio', {
+      controls: true,
+      preload: 'none',
+      src,
+      'aria-label': '播放本轮受访者原声录音',
+    }),
+  )
+}
+
+function evaluateClientTurnEou(rawText, silenceMs, transcribingCount, customConfig) {
+  const cfg = { ...CALL_EOU_DEFAULTS, ...(customConfig ?? {}) }
+  const text = String(rawText ?? '').trim()
+  if (transcribingCount > 0) {
+    const total = cfg.thinkingSilenceMs + cfg.graceMs
+    return { status: 'transcribing', isThinkingPause: true, inGrace: false, shouldCommit: false, requiredSilenceMs: cfg.thinkingSilenceMs, graceMs: cfg.graceMs, remainingMs: total, progress: 0, reason: '正在后台转写刚说出的片段…' }
+  }
+  if (!text) {
+    const total = cfg.thinkingSilenceMs + cfg.graceMs
+    return { status: 'empty', isThinkingPause: false, inGrace: false, shouldCommit: false, requiredSilenceMs: cfg.thinkingSilenceMs, graceMs: cfg.graceMs, remainingMs: total, progress: 0, reason: '请直接开口讲述，停顿回忆时不会抢答' }
+  }
+
+  let isThinkingPause = false
+  let requiredSilenceMs = cfg.completeSilenceMs
+  let reason = '语义已完整'
+
+  if (CALL_EXPLICIT_FINISH.test(text)) {
+    requiredSilenceMs = 1100
+    reason = '识别到结束提示语'
+  } else if (CALL_OPEN_PUNCT.test(text)) {
+    isThinkingPause = true
+    requiredSilenceMs = cfg.thinkingSilenceMs
+    reason = '句末未闭合，保护回忆停顿'
+  } else {
+    const core = text.replace(/[。！？!?.…\s]+$/g, '')
+    const chars = countClientContentChars(core)
+    if (CALL_TRAILING_FILLER.test(core)) {
+      isThinkingPause = true
+      requiredSilenceMs = cfg.thinkingSilenceMs
+      reason = '检测到思考语气词，请慢慢回忆'
+    } else if (CALL_TRAILING_CONJ.test(core)) {
+      isThinkingPause = true
+      requiredSilenceMs = cfg.thinkingSilenceMs
+      reason = '检测到转折或时间引出词，等待下文'
+    } else if (CALL_TRAILING_DANGLING.test(core)) {
+      isThinkingPause = true
+      requiredSilenceMs = cfg.thinkingSilenceMs
+      reason = '半句尚未说完，保留长停顿窗口'
+    } else if (chars < 8 && !CALL_SHORT_COMPLETE.test(text)) {
+      isThinkingPause = true
+      requiredSilenceMs = cfg.thinkingSilenceMs
+      reason = '话头刚展开，等待继续讲述'
+    }
+  }
+
+  const total = requiredSilenceMs + cfg.graceMs
+  const shouldCommit = silenceMs >= total
+  const inGrace = !shouldCommit && silenceMs >= requiredSilenceMs
+  const remainingMs = Math.max(0, total - silenceMs)
+  const progress = inGrace ? Math.min(1, Math.max(0, (silenceMs - requiredSilenceMs) / Math.max(1, cfg.graceMs))) : 0
+
+  return {
+    status: isThinkingPause ? 'thinking_pause' : 'complete',
+    isThinkingPause,
+    inGrace,
+    shouldCommit,
+    requiredSilenceMs,
+    graceMs: cfg.graceMs,
+    remainingMs,
+    progress,
+    reason,
+  }
+}
+
+function float32ChunksToWav16k(chunks, inputSampleRate) {
+  let totalInput = 0
+  for (const chunk of chunks) totalInput += chunk.length
+  if (!totalInput) return null
+
+  const merged = new Float32Array(totalInput)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.length
+  }
+
+  const targetRate = 16000
+  let pcmSamples
+  if (!inputSampleRate || inputSampleRate === targetRate) {
+    pcmSamples = merged
+  } else {
+    const ratio = inputSampleRate / targetRate
+    const outLen = Math.max(1, Math.floor(merged.length / ratio))
+    pcmSamples = new Float32Array(outLen)
+    for (let i = 0; i < outLen; i++) {
+      const start = Math.floor(i * ratio)
+      const end = Math.min(merged.length, Math.max(start + 1, Math.floor((i + 1) * ratio)))
+      let sum = 0
+      for (let j = start; j < end; j++) sum += merged[j]
+      pcmSamples[i] = sum / (end - start)
+    }
+  }
+
+  const buffer = new ArrayBuffer(44 + pcmSamples.length * 2)
+  const view = new DataView(buffer)
+  const writeAscii = (pos, str) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(pos + i, str.charCodeAt(i))
+  }
+  writeAscii(0, 'RIFF')
+  view.setUint32(4, buffer.byteLength - 8, true)
+  writeAscii(8, 'WAVE')
+  writeAscii(12, 'fmt ')
+  view.setUint32(16, 16, true)
+  view.setUint16(20, 1, true)
+  view.setUint16(22, 1, true)
+  view.setUint32(24, targetRate, true)
+  view.setUint32(28, targetRate * 2, true)
+  view.setUint16(32, 2, true)
+  view.setUint16(34, 16, true)
+  writeAscii(36, 'data')
+  view.setUint32(40, pcmSamples.length * 2, true)
+  for (let i = 0; i < pcmSamples.length; i++) {
+    const clamped = Math.max(-1, Math.min(1, pcmSamples[i]))
+    view.setInt16(44 + i * 2, clamped < 0 ? clamped * 32768 : clamped * 32767, true)
+  }
+  return buffer
+}
+
+const WORKLET_CODE = [
+  'class ParableVoiceCapture extends AudioWorkletProcessor {',
+  '  process(inputs) {',
+  '    const ch = inputs[0] && inputs[0][0];',
+  '    if (ch && ch.length) this.port.postMessage(ch.slice());',
+  '    return true;',
+  '  }',
+  '}',
+  'registerProcessor("parable-voice-capture", ParableVoiceCapture);',
+].join('\n')
+
+function usePhoneCallSession({ interview, active, busy, streamingQuestionText = '', streamingTurnKey = '', onCommitTurn, onBargeInAbortStep, onResumeStep }) {
+  const [phase, setPhase] = useState('idle')
+  const [note, setNote] = useState('')
+  const [error, setError] = useState('')
+  const [turnText, setTurnText] = useState('')
+  const [segmentCount, setSegmentCount] = useState(0)
+  const [transcribingCount, setTranscribingCount] = useState(0)
+  const [eouView, setEouView] = useState(null)
+  const [voiceConfig, setVoiceConfig] = useState(null)
+  const [echoGuard, setEchoGuard] = useState(true)
+
+  const orbRef = useRef(null)
+  const phaseRef = useRef('idle')
+  const busyRef = useRef(busy)
+  const echoGuardRef = useRef(true)
+  const turnTextRef = useRef('')
+  const transcribingRef = useRef(0)
+  const mergeNextRef = useRef(false)
+  const commitingRef = useRef(false)
+  const lastSpokenIdRef = useRef('')
+  const lastSpeechEndRef = useRef(Date.now())
+  const audioOutRef = useRef(null)
+  const isSpeakerPlayingRef = useRef(false)
+  const speakerStartedAtRef = useRef(0)
+  const ttsQueueRef = useRef(null)
+  const ttsStreamStateRef = useRef({ turnKey: '', consumedSource: '' })
+  const sessionAbortRef = useRef(null)
+  const uploadChainRef = useRef(Promise.resolve())
+  const captureRef = useRef(null)
+  const browserAsrRef = useRef({ recognition: null, buffer: '', networkBlocked: false })
+
+  useEffect(() => { echoGuardRef.current = echoGuard }, [echoGuard])
+
+  const syncPhase = useCallback((next) => {
+    phaseRef.current = next
+    setPhase(next)
+  }, [])
+
+  const syncTurnText = useCallback((next) => {
+    turnTextRef.current = next
+    setTurnText(next)
+  }, [])
+
+  const stopSpeakerOutput = useCallback(() => {
+    if (ttsQueueRef.current) {
+      ttsQueueRef.current.aborted = true
+      ttsQueueRef.current.abort?.abort()
+      ttsQueueRef.current = null
+    }
+    ttsStreamStateRef.current = { turnKey: '', consumedSource: '' }
+    isSpeakerPlayingRef.current = false
+    if (audioOutRef.current) {
+      try {
+        audioOutRef.current.pause()
+        if (audioOutRef.current.dataset?.blobUrl) URL.revokeObjectURL(audioOutRef.current.dataset.blobUrl)
+      } catch {}
+      audioOutRef.current = null
+    }
+    try { window.speechSynthesis?.cancel() } catch {}
+  }, [])
+
+  const enqueueSentences = useCallback((sentences, { reset = false } = {}) => {
+    const cleanList = (sentences ?? []).map(s => String(s ?? '').trim()).filter(Boolean)
+    if (!active) return
+    if (reset) stopSpeakerOutput()
+    if (!cleanList.length) return
+
+    let q = ttsQueueRef.current
+    if (!q || q.aborted) {
+      q = { abort: new AbortController(), items: [], running: false, aborted: false }
+      ttsQueueRef.current = q
+    }
+
+    for (const sentence of cleanList) {
+      q.items.push({ text: sentence, fetchPromise: null })
+    }
+
+    const startPrefetch = (item) => {
+      if (!item || item.fetchPromise || q.aborted) return
+      item.fetchPromise = fetch('/parable-api/tts', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: item.text }),
+        signal: q.abort.signal,
+      }).then(async (res) => {
+        if (!res.ok) return null
+        const blob = await res.blob()
+        return blob.size > 0 ? blob : null
+      }).catch(() => null)
+    }
+
+    startPrefetch(q.items[0])
+
+    if (!q.running) {
+      q.running = true
+      syncPhase('speaking')
+      setNote('采访者正在语音提问（随时连续开口或点「跳过播报」即可打断）')
+
+      ;(async () => {
+        while (!q.aborted && q.items.length > 0) {
+          const currentItem = q.items.shift()
+          startPrefetch(q.items[0])
+          const blob = await currentItem.fetchPromise
+          if (q.aborted) break
+
+          if (blob) {
+            const played = await new Promise((resolve) => {
+              const blobUrl = URL.createObjectURL(blob)
+              const player = new Audio(blobUrl)
+              player.dataset.blobUrl = blobUrl
+              audioOutRef.current = player
+              isSpeakerPlayingRef.current = true
+              speakerStartedAtRef.current = Date.now()
+              const done = (ok) => {
+                URL.revokeObjectURL(blobUrl)
+                if (audioOutRef.current === player) audioOutRef.current = null
+                isSpeakerPlayingRef.current = false
+                resolve(ok)
+              }
+              player.onended = () => done(true)
+              player.onerror = () => done(false)
+              player.play().catch(() => done(false))
+            })
+            if (q.aborted) break
+            if (played) continue
+          }
+
+          // 浏览器本地语音合成兜底（适配未配云端 TTS 的非 Windows 环境）
+          if (typeof window !== 'undefined' && window.speechSynthesis && typeof SpeechSynthesisUtterance !== 'undefined') {
+            await new Promise((resolve) => {
+              try {
+                const utter = new SpeechSynthesisUtterance(currentItem.text)
+                utter.lang = 'zh-CN'
+                const voices = window.speechSynthesis.getVoices?.() ?? []
+                const zhNatural = voices.find(v => /zh/i.test(v.lang) && /natural|xiaoxiao|yunxi/i.test(v.name))
+                  || voices.find(v => /zh/i.test(v.lang))
+                if (zhNatural) utter.voice = zhNatural
+                isSpeakerPlayingRef.current = true
+                speakerStartedAtRef.current = Date.now()
+                const done = () => {
+                  isSpeakerPlayingRef.current = false
+                  resolve()
+                }
+                utter.onend = done
+                utter.onerror = done
+                window.speechSynthesis.speak(utter)
+              } catch {
+                isSpeakerPlayingRef.current = false
+                resolve()
+              }
+            })
+          }
+        }
+
+        if (ttsQueueRef.current === q && !q.aborted) {
+          q.running = false
+          if (busyRef.current) {
+            syncPhase('generating')
+            setNote('采访者正在继续组织下一句…')
+          } else {
+            ttsQueueRef.current = null
+            lastSpeechEndRef.current = Date.now()
+            if (phaseRef.current === 'speaking' || phaseRef.current === 'generating') {
+              syncPhase('listening')
+              setNote('请直接开口讲述；回忆停顿 5–10 秒不会被抢答')
+            }
+          }
+        }
+      })()
+    }
+  }, [active, stopSpeakerOutput, syncPhase])
+
+  const speakQuestion = useCallback((questionText) => {
+    const clean = String(questionText ?? '').trim()
+    if (!clean || !active) return
+    const { sentences } = splitClientSentences(clean, true)
+    enqueueSentences(sentences, { reset: true })
+  }, [active, enqueueSentences])
+
+  useEffect(() => {
+    busyRef.current = busy
+    if (active && busy && phaseRef.current !== 'listening' && phaseRef.current !== 'speaking') {
+      syncPhase('generating')
+    }
+    if (active && !busy && ttsQueueRef.current && !ttsQueueRef.current.running && !ttsQueueRef.current.items.length) {
+      ttsQueueRef.current = null
+      lastSpeechEndRef.current = Date.now()
+      if (phaseRef.current === 'speaking' || phaseRef.current === 'generating') {
+        syncPhase('listening')
+        setNote('请直接开口讲述；回忆停顿 5–10 秒不会被抢答')
+      }
+    }
+  }, [busy, active, syncPhase])
+
+  // 流式首句抢先播报：模型流式产出完整首句时立即开始语音合成与播报，无需等待整段生成完毕。
+  useEffect(() => {
+    if (!active || !busy || interview.status === 'ended') return
+    if (phaseRef.current === 'idle' || phaseRef.current === 'connecting' || phaseRef.current === 'paused') return
+    if (turnTextRef.current.trim()) return
+    const normalized = String(streamingQuestionText ?? '').trimStart()
+    if (!normalized || !streamingTurnKey) return
+
+    const st = ttsStreamStateRef.current
+    if (st.turnKey !== streamingTurnKey) {
+      st.turnKey = streamingTurnKey
+      st.consumedSource = ''
+    }
+    if (!normalized.startsWith(st.consumedSource)) return
+
+    const unconsumed = normalized.slice(st.consumedSource.length)
+    const { sentences, consumedLength } = splitClientSentences(unconsumed, false)
+    if (sentences.length > 0 && consumedLength > 0) {
+      st.consumedSource = normalized.slice(0, st.consumedSource.length + consumedLength)
+      enqueueSentences(sentences, { reset: false })
+    }
+  }, [active, busy, enqueueSentences, interview.status, streamingQuestionText, streamingTurnKey])
+
+  // 当新一轮采访者消息落库时：若已流式播报过前缀则仅无缝补齐尾句，否则按分句队列播报全文。
+  useEffect(() => {
+    if (!active || interview.status === 'ended') return
+    const last = interview.messages.at(-1)
+    if (!last || last.actor !== 'interviewer' || !last.id) return
+    if (lastSpokenIdRef.current === last.id) return
+    if (phaseRef.current === 'idle' || phaseRef.current === 'connecting') return
+    if (turnTextRef.current.trim()) return
+
+    lastSpokenIdRef.current = last.id
+    const prevMsg = interview.messages.length >= 2 ? interview.messages[interview.messages.length - 2] : null
+    const st = ttsStreamStateRef.current
+    const fullTrimmed = String(last.content ?? '').trimStart()
+
+    if (st.turnKey && prevMsg?.id === st.turnKey && st.consumedSource && fullTrimmed.startsWith(st.consumedSource)) {
+      const tail = fullTrimmed.slice(st.consumedSource.length).trim()
+      ttsStreamStateRef.current = { turnKey: '', consumedSource: '' }
+      if (tail) {
+        const { sentences } = splitClientSentences(tail, true)
+        enqueueSentences(sentences, { reset: false })
+      } else if (!ttsQueueRef.current?.running && !ttsQueueRef.current?.items?.length) {
+        ttsQueueRef.current = null
+        lastSpeechEndRef.current = Date.now()
+        syncPhase('listening')
+        setNote('请直接开口讲述；回忆停顿 5–10 秒不会被抢答')
+      }
+      return
+    }
+
+    ttsStreamStateRef.current = { turnKey: '', consumedSource: '' }
+    speakQuestion(last.content)
+  }, [active, enqueueSentences, interview.messages, interview.status, speakQuestion, syncPhase])
+
+  const uploadSegmentBuffer = useCallback((wavBuffer, fallbackText = '') => {
+    const interviewId = interview.id
+    const signal = sessionAbortRef.current?.signal
+    transcribingRef.current += 1
+    setTranscribingCount(transcribingRef.current)
+
+    uploadChainRef.current = uploadChainRef.current.then(async () => {
+      if (signal?.aborted) return
+      const query = fallbackText ? `?fallbackText=${encodeURIComponent(fallbackText)}` : ''
+      const res = await fetch(`/parable-api/interviews/${encodeURIComponent(interviewId)}/voice-segments${query}`, {
+        method: 'POST',
+        headers: { 'content-type': 'audio/wav', accept: 'application/json' },
+        body: wavBuffer,
+        signal,
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        throw new Error(data?.error || `语音分片转写失败（HTTP ${res.status}）`)
+      }
+      if (data?.saved && data?.text) {
+        const prev = turnTextRef.current.trimEnd()
+        const combined = prev ? `${prev} ${data.text}` : data.text
+        syncTurnText(combined)
+        setSegmentCount(data.draft?.segmentCount ?? 1)
+        lastSpeechEndRef.current = Date.now()
+      }
+      setError('')
+    }).catch((err) => {
+      if (!signal?.aborted) setError(String(err?.message || err))
+    }).finally(() => {
+      transcribingRef.current = Math.max(0, transcribingRef.current - 1)
+      setTranscribingCount(transcribingRef.current)
+    })
+
+    return uploadChainRef.current
+  }, [interview.id, syncTurnText])
+
+  const flushActiveSpeech = useCallback(() => {
+    const cap = captureRef.current
+    if (!cap || !cap.segmentChunks.length) return Promise.resolve()
+    const chunks = cap.segmentChunks
+    const voicedMs = cap.voicedMs
+    cap.segmentChunks = []
+    cap.segmentSamples = 0
+    cap.voicedMs = 0
+    cap.speaking = false
+    if (voicedMs < 200) return Promise.resolve()
+    const wav = float32ChunksToWav16k(chunks, cap.sampleRate)
+    const fb = browserAsrRef.current.buffer.trim()
+    browserAsrRef.current.buffer = ''
+    if (!wav) return Promise.resolve()
+    return uploadSegmentBuffer(wav, fb)
+  }, [uploadSegmentBuffer])
+
+  const commitTurnNow = useCallback(async () => {
+    if (commitingRef.current || busyRef.current) return
+    commitingRef.current = true
+    try {
+      await flushActiveSpeech()
+      await uploadChainRef.current
+      const content = turnTextRef.current.trim()
+      if (!content) {
+        commitingRef.current = false
+        return
+      }
+      const mergeLastRespondent = mergeNextRef.current || interview.messages.at(-1)?.actor === 'respondent'
+      mergeNextRef.current = false
+      syncPhase('generating')
+      setEouView(null)
+      setNote('已提交本轮回答，采访者正在思考下一问（连续开口可补充刚才的话）')
+      await onCommitTurn({ content, mergeLastRespondent }, () => {
+        syncTurnText('')
+        setSegmentCount(0)
+      })
+    } catch (err) {
+      if (err?.code !== 'BARGE_IN_ABORTED' && err?.name !== 'AbortError') {
+        setError(String(err?.message || err))
+        syncPhase('listening')
+      }
+    } finally {
+      commitingRef.current = false
+    }
+  }, [flushActiveSpeech, interview.messages, onCommitTurn, syncPhase, syncTurnText])
+
+  // 建立全双工麦克风采集、防回声 VAD 分片与断线草稿恢复。
+  useEffect(() => {
+    if (!active || interview.status === 'ended') return undefined
+    let cancelled = false
+    const sessionAbort = new AbortController()
+    sessionAbortRef.current = sessionAbort
+    syncPhase('connecting')
+    setError('')
+    setNote('正在连接电话语音通道并检查未完成录音…')
+
+    let stream = null
+    let audioCtx = null
+    let workletNode = null
+    let workletUrl = ''
+    let tickTimer = null
+
+    const teardown = () => {
+      cancelled = true
+      clearInterval(tickTimer)
+      stopSpeakerOutput()
+      sessionAbort.abort()
+      try { browserAsrRef.current.recognition?.stop() } catch {}
+      browserAsrRef.current = { recognition: null, buffer: '', networkBlocked: false }
+      try { workletNode?.disconnect() } catch {}
+      if (workletUrl) URL.revokeObjectURL(workletUrl)
+      if (audioCtx && audioCtx.state !== 'closed') {
+        audioCtx.close().catch(() => {})
+      }
+      stream?.getTracks().forEach(track => track.stop())
+      captureRef.current = null
+      syncPhase('idle')
+    }
+
+    ;(async () => {
+      try {
+        const [cfg, vState] = await Promise.all([
+          api('/voice/config', { signal: sessionAbort.signal }),
+          api(`/interviews/${encodeURIComponent(interview.id)}/voice-state`, { signal: sessionAbort.signal }),
+        ])
+        if (cancelled) return
+        setVoiceConfig(cfg)
+
+        const recoveredText = vState?.draft?.combinedText?.trim() ?? ''
+        if (recoveredText) {
+          syncTurnText(recoveredText)
+          setSegmentCount(vState.draft.segmentCount || 0)
+        }
+
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new Error('当前环境不支持麦克风访问，请使用 DSH 桌面端、localhost 或 HTTPS 打开。')
+        }
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: 1,
+          },
+        })
+        if (cancelled) {
+          stream.getTracks().forEach(t => t.stop())
+          return
+        }
+
+        // 若未启用本地 SenseVoice 且未配置云端 ASR，则挂载浏览器原生连续语音识别兜底并显式监控网络可用性。
+        const SpeechRec = !cfg.asrReady && (window.SpeechRecognition || window.webkitSpeechRecognition)
+        if (SpeechRec) {
+          try {
+            const rec = new SpeechRec()
+            rec.lang = 'zh-CN'
+            rec.continuous = true
+            rec.interimResults = false
+            rec.onresult = (ev) => {
+              browserAsrRef.current.networkBlocked = false
+              for (let i = ev.resultIndex; i < ev.results.length; i++) {
+                if (ev.results[i].isFinal) {
+                  browserAsrRef.current.buffer += ' ' + ev.results[i][0].transcript
+                }
+              }
+            }
+            rec.onerror = (ev) => {
+              if (ev?.error === 'network' || ev?.error === 'service-not-allowed') {
+                browserAsrRef.current.networkBlocked = true
+                setError('当前浏览器原生语音识别网络受阻；建议在 DSH 启用离线 SenseVoice，或在 parable-preview.env 配置 PARABLE_ASR_URL（当前仍可听语音并直接在下方框内打字回应）。')
+              }
+            }
+            rec.onend = () => {
+              if (!cancelled && phaseRef.current !== 'paused' && !browserAsrRef.current.networkBlocked) {
+                try { rec.start() } catch {}
+              }
+            }
+            rec.start()
+            browserAsrRef.current.recognition = rec
+          } catch {}
+        } else if (!cfg.asrReady) {
+          setError('提示：尚未启用离线 SenseVoice 或配置 PARABLE_ASR_URL；您仍可收听语音提问并在下方文本框输入。')
+        }
+
+        const AudioCtx = window.AudioContext || window.webkitAudioContext
+        audioCtx = new AudioCtx()
+        const sampleRate = audioCtx.sampleRate || 48000
+        const maxSegMs = Math.min(12000, Math.max(4000, (cfg.maxDurationSeconds || 15) * 800))
+        // 预留 950ms 环形预卷缓冲，确保 580–760ms 防误触打断确认后也不会丢失受访者起首第一个字。
+        const preRollMaxSamples = Math.round(sampleRate * 0.95)
+        const eouCfg = { ...CALL_EOU_DEFAULTS, ...(cfg.eou ?? {}) }
+
+        const cap = {
+          sampleRate,
+          noiseFloor: 0.006,
+          preRollChunks: [],
+          preRollSamples: 0,
+          segmentChunks: [],
+          segmentSamples: 0,
+          speaking: false,
+          voicedMs: 0,
+          silenceMsInSeg: 0,
+          bargeInMs: 0,
+        }
+        captureRef.current = cap
+
+        const handlePcmFrame = (samples) => {
+          if (cancelled || phaseRef.current === 'paused') return
+          let sumSq = 0
+          for (let i = 0; i < samples.length; i++) sumSq += samples[i] * samples[i]
+          const rms = Math.sqrt(sumSq / samples.length)
+          const frameMs = (samples.length / sampleRate) * 1000
+          const level = Math.min(1, rms * 14)
+          orbRef.current?.style.setProperty('--pw-mic-level', level.toFixed(2))
+
+          const currentPhase = phaseRef.current
+          // 采访者播报或生成下一问期间：区分扬声器外放防回声与思考态防咳嗽误取消。
+          if (currentPhase === 'speaking' || currentPhase === 'generating' || busyRef.current) {
+            cap.preRollChunks.push(samples)
+            cap.preRollSamples += samples.length
+            while (cap.preRollSamples > preRollMaxSamples && cap.preRollChunks.length > 1) {
+              cap.preRollSamples -= cap.preRollChunks.shift().length
+            }
+
+            const speakerActive = isSpeakerPlayingRef.current || currentPhase === 'speaking'
+            if (speakerActive && echoGuardRef.current && Date.now() - speakerStartedAtRef.current < eouCfg.echoGuardWindowMs) {
+              cap.bargeInMs = 0
+              return
+            }
+
+            const bargeThreshold = speakerActive
+              ? (echoGuardRef.current ? Math.max(cap.noiseFloor * 6.5, 0.058) : Math.max(cap.noiseFloor * 4.0, 0.028))
+              : Math.max(cap.noiseFloor * 3.8, 0.028)
+            const requiredHoldMs = speakerActive
+              ? (echoGuardRef.current ? eouCfg.bargeInHoldMs : eouCfg.headsetBargeInHoldMs)
+              : eouCfg.generatingBargeInHoldMs
+
+            if (rms >= bargeThreshold) {
+              cap.bargeInMs += frameMs
+              if (cap.bargeInMs >= requiredHoldMs) {
+                cap.bargeInMs = 0
+                const wasGenerating = currentPhase === 'generating' || busyRef.current
+                stopSpeakerOutput()
+                if (wasGenerating) {
+                  mergeNextRef.current = true
+                  onBargeInAbortStep?.()
+                }
+                cap.segmentChunks = [...cap.preRollChunks]
+                cap.segmentSamples = cap.preRollSamples
+                cap.preRollChunks = []
+                cap.preRollSamples = 0
+                cap.speaking = true
+                cap.voicedMs = requiredHoldMs
+                cap.silenceMsInSeg = 0
+                lastSpeechEndRef.current = Date.now()
+                syncPhase('listening')
+                setEouView(null)
+                setNote(wasGenerating ? '已暂停追问生成，请继续补充您刚才的话…' : '已打断播报，正在倾听您讲述…')
+              }
+            } else {
+              cap.bargeInMs = Math.max(0, cap.bargeInMs - frameMs * 0.65)
+            }
+            return
+          }
+
+          const onset = Math.max(cap.noiseFloor * 3.0, 0.015)
+          const sustain = Math.max(cap.noiseFloor * 2.1, 0.010)
+          const isSpeech = cap.speaking ? rms >= sustain : rms >= onset
+
+          if (!isSpeech && !cap.speaking) {
+            cap.noiseFloor = Math.max(0.003, Math.min(0.022, cap.noiseFloor * 0.992 + rms * 0.008))
+            cap.preRollChunks.push(samples)
+            cap.preRollSamples += samples.length
+            while (cap.preRollSamples > preRollMaxSamples && cap.preRollChunks.length > 1) {
+              cap.preRollSamples -= cap.preRollChunks.shift().length
+            }
+            return
+          }
+
+          if (isSpeech) {
+            if (!cap.speaking) {
+              cap.speaking = true
+              cap.segmentChunks = [...cap.preRollChunks]
+              cap.segmentSamples = cap.preRollSamples
+              cap.preRollChunks = []
+              cap.preRollSamples = 0
+              cap.silenceMsInSeg = 0
+              if (phaseRef.current === 'thinking_pause' || phaseRef.current === 'commit_grace') {
+                syncPhase('listening')
+                setEouView(null)
+                setNote('正在倾听您继续讲述…')
+              }
+            }
+            cap.segmentChunks.push(samples)
+            cap.segmentSamples += samples.length
+            cap.voicedMs += frameMs
+            cap.silenceMsInSeg = 0
+            lastSpeechEndRef.current = Date.now()
+
+            const segDurationMs = (cap.segmentSamples / sampleRate) * 1000
+            if (segDurationMs >= maxSegMs) {
+              void flushActiveSpeech()
+            }
+          } else {
+            cap.segmentChunks.push(samples)
+            cap.segmentSamples += samples.length
+            cap.silenceMsInSeg += frameMs
+            if (cap.silenceMsInSeg >= eouCfg.segmentSilenceMs) {
+              void flushActiveSpeech()
+            }
+          }
+        }
+
+        const source = audioCtx.createMediaStreamSource(stream)
+        if (audioCtx.audioWorklet) {
+          workletUrl = URL.createObjectURL(new Blob([WORKLET_CODE], { type: 'application/javascript' }))
+          await audioCtx.audioWorklet.addModule(workletUrl)
+          workletNode = new AudioWorkletNode(audioCtx, 'parable-voice-capture')
+          workletNode.port.onmessage = (ev) => handlePcmFrame(ev.data)
+          source.connect(workletNode)
+        } else {
+          const proc = audioCtx.createScriptProcessor(2048, 1, 1)
+          proc.onaudioprocess = (ev) => handlePcmFrame(new Float32Array(ev.inputBuffer.getChannelData(0)))
+          const mute = audioCtx.createGain()
+          mute.gain.value = 0
+          source.connect(proc)
+          proc.connect(mute)
+          mute.connect(audioCtx.destination)
+          workletNode = proc
+        }
+
+        lastSpeechEndRef.current = Date.now()
+        const lastMsg = interview.messages.at(-1)
+        if (recoveredText) {
+          syncPhase('listening')
+          setNote(`已恢复上次未提交的 ${vState.draft.segmentCount} 段语音讲述，可继续补充或直接发送。`)
+          if (lastMsg?.actor === 'interviewer') lastSpokenIdRef.current = lastMsg.id
+        } else if (vState?.needsInterviewerStep && !busyRef.current) {
+          syncPhase('generating')
+          setNote('检测到上一轮回答尚未获得提问回应，正在为您续接…')
+          onResumeStep?.()
+        } else if (lastMsg?.actor === 'interviewer' && lastMsg.id) {
+          lastSpokenIdRef.current = lastMsg.id
+          speakQuestion(lastMsg.content)
+        } else {
+          syncPhase('listening')
+          setNote('电话语音已就绪，请直接开口讲述。')
+        }
+
+        tickTimer = setInterval(() => {
+          if (cancelled || commitingRef.current || busyRef.current) return
+          const p = phaseRef.current
+          if (p !== 'listening' && p !== 'thinking_pause' && p !== 'commit_grace') return
+          if (cap.speaking) {
+            setEouView(null)
+            return
+          }
+          const silenceMs = Date.now() - lastSpeechEndRef.current
+          const eou = evaluateClientTurnEou(turnTextRef.current, silenceMs, transcribingRef.current, eouCfg)
+          setEouView(eou)
+          if (!turnTextRef.current.trim()) return
+
+          if (eou.shouldCommit) {
+            void commitTurnNow()
+          } else if (eou.inGrace) {
+            if (p !== 'commit_grace') syncPhase('commit_grace')
+            setNote(`即将回应您的讲述（继续开口可随时补充 · ${(eou.remainingMs / 1000).toFixed(1)}s）`)
+          } else if (eou.isThinkingPause && silenceMs >= 1100) {
+            if (p !== 'thinking_pause') syncPhase('thinking_pause')
+            setNote(`${eou.reason} · 停顿保护剩余 ${Math.ceil(eou.remainingMs / 1000)} 秒`)
+          } else if (p !== 'listening') {
+            syncPhase('listening')
+          }
+        }, 150)
+      } catch (err) {
+        if (!cancelled) {
+          setError(speechError(err?.name, err?.message))
+          syncPhase('paused')
+          setNote('语音采集未启动，请检查权限后重试，或切回文字模式。')
+        }
+      }
+    })()
+
+    return teardown
+  }, [active, interview.id, interview.status])
+
+  const togglePause = useCallback(async () => {
+    if (phaseRef.current === 'paused') {
+      lastSpeechEndRef.current = Date.now()
+      syncPhase('listening')
+      setNote('已恢复收音，请继续讲述。')
+    } else {
+      stopSpeakerOutput()
+      await flushActiveSpeech()
+      syncPhase('paused')
+      setEouView(null)
+      setNote('已暂停收音，您可以慢慢思考或修改下方文字，准备好再继续。')
+    }
+  }, [flushActiveSpeech, stopSpeakerOutput, syncPhase])
+
+  const skipSpeaking = useCallback(() => {
+    stopSpeakerOutput()
+    lastSpeechEndRef.current = Date.now()
+    syncPhase('listening')
+    setNote('已跳过语音播报，请直接开口讲述。')
+  }, [stopSpeakerOutput, syncPhase])
+
+  const replayQuestion = useCallback(() => {
+    const lastInterviewer = [...interview.messages].reverse().find(m => m.actor === 'interviewer')
+    if (lastInterviewer?.content) speakQuestion(lastInterviewer.content)
+  }, [interview.messages, speakQuestion])
+
+  const discardDraft = useCallback(async () => {
+    syncTurnText('')
+    setSegmentCount(0)
+    setEouView(null)
+    lastSpeechEndRef.current = Date.now()
+    try {
+      await api(`/interviews/${encodeURIComponent(interview.id)}/voice-state`, { method: 'DELETE' })
+    } catch {}
+    setNote('已清空本轮未发送语音草稿，可重新讲述。')
+  }, [interview.id, syncTurnText])
+
+  const editTurnText = useCallback((nextValue) => {
+    syncTurnText(nextValue)
+    lastSpeechEndRef.current = Date.now() + 2000
+  }, [syncTurnText])
+
+  const toggleEchoGuard = useCallback(() => {
+    setEchoGuard(prev => !prev)
+  }, [])
+
+  return {
+    phase,
+    note,
+    error,
+    turnText,
+    segmentCount,
+    transcribingCount,
+    eouView,
+    voiceConfig,
+    echoGuard,
+    orbRef,
+    editTurnText,
+    toggleEchoGuard,
+    togglePause,
+    skipSpeaking,
+    replayQuestion,
+    discardDraft,
+    commitTurnNow,
+  }
+}
+
+const CALL_PHASE_META = {
+  connecting: { label: '正在接通', tone: 'neutral', orb: '' },
+  speaking: { label: '采访者提问中 · 开口可打断', tone: 'accent', orb: 'is-speaking' },
+  listening: { label: '正在聆听 · 边说边转', tone: 'green', orb: 'is-listening' },
+  thinking_pause: { label: '回忆停顿保护（不抢答）', tone: 'warning', orb: 'is-thinking-pause' },
+  commit_grace: { label: '即将回应 · 开口可补充', tone: 'accent', orb: 'is-speaking' },
+  generating: { label: '采访者思考中 · 连续开口可追补', tone: 'accent', orb: 'is-generating' },
+  paused: { label: '已暂停收音', tone: 'neutral', orb: 'is-paused' },
+  idle: { label: '未接通', tone: 'neutral', orb: 'is-paused' },
+}
+
+function VoiceCallDock({ call, busy, onFinish, onExit }) {
+  const meta = CALL_PHASE_META[call.phase] ?? CALL_PHASE_META.listening
+  const showGraceBar = call.phase === 'commit_grace' && call.eouView
+  return h('div', { className: 'pw-call-dock', role: 'region', 'aria-label': '电话语音访谈控台' },
+    h('div', { className: 'pw-call-head' },
+      h('div', { className: 'pw-call-status' },
+        h('span', { ref: call.orbRef, className: `pw-call-orb ${meta.orb}`, 'aria-hidden': true }),
+        h(Pill, { tone: meta.tone, children: meta.label }),
+        call.segmentCount > 0
+          ? h('span', { style: { fontFamily: T.sans, fontSize: 12, color: T.muted } },
+            `本轮已存原声 ${call.segmentCount} 段${call.transcribingCount > 0 ? ` · 转写中(${call.transcribingCount})` : ''}`)
+          : call.transcribingCount > 0
+            ? h('span', { style: { fontFamily: T.sans, fontSize: 12, color: T.muted } }, '正在后台转写语音…')
+            : null,
+      ),
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+        h(Button, {
+          size: 'sm',
+          variant: 'ghost',
+          onClick: call.toggleEchoGuard,
+          title: call.echoGuard
+            ? '当前为笔记本外放防回声模式（抑制扬声器自打断）；佩戴耳机时可切换为灵敏打断'
+            : '当前为耳机灵敏打断模式；若使用扬声器外放建议切回防回声模式',
+        }, call.echoGuard ? '外放防回声' : '耳机灵敏模式'),
+        call.phase === 'speaking'
+          ? h(Button, { size: 'sm', variant: 'accent', onClick: call.skipSpeaking }, '跳过播报 · 直接说')
+          : h(Button, { size: 'sm', variant: 'ghost', disabled: busy, onClick: call.replayQuestion }, '重播问题'),
+        h(Button, {
+          size: 'sm',
+          variant: call.phase === 'paused' ? 'accent' : 'ghost',
+          disabled: busy,
+          onClick: call.togglePause,
+        }, call.phase === 'paused' ? '继续收音' : '暂停慢慢想'),
+        h(Button, { size: 'sm', variant: 'ghost', onClick: onExit }, '切回文字模式'),
+      ),
+    ),
+    showGraceBar
+      ? h('div', { className: 'pw-call-progress', 'aria-hidden': true },
+        h('div', { className: 'pw-call-progress-bar', style: { width: `${Math.round((call.eouView.progress || 0) * 100)}%` } }))
+      : null,
+    h('textarea', {
+      className: 'pw-call-transcript pw-input',
+      rows: 2,
+      value: call.turnText,
+      readOnly: busy,
+      onChange: (ev) => call.editTurnText(ev.target.value),
+      placeholder: '您说出的话会实时分段转写到这里；回忆停顿 5–10 秒不会被 AI 打断，也可直接打字或微调文字。',
+      'aria-label': '本轮实时语音转写草稿',
+    }),
+    call.note
+      ? h('div', { role: 'status', style: { fontFamily: T.sans, fontSize: 12, color: T.muted } }, call.note)
+      : null,
+    call.error
+      ? h('div', { role: 'alert', style: { fontFamily: T.sans, fontSize: 12, color: T.red } }, call.error)
+      : null,
+    h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' } },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+        h(Button, { variant: 'danger', size: 'sm', disabled: busy, onClick: onFinish }, '结束访谈'),
+        call.turnText.trim()
+          ? h(Button, { variant: 'quiet', size: 'sm', disabled: busy, onClick: call.discardDraft }, '清空本轮草稿')
+          : null,
+      ),
+      h(Button, {
+        variant: 'primary',
+        disabled: busy || (!call.turnText.trim() && call.transcribingCount === 0),
+        onClick: call.commitTurnNow,
+      }, busy ? '采访者思考中…' : '说完回应 ↗'),
+    ),
+  )
+}
+
 /** 每个原文片段紧跟对应按钮。切换引文或访谈时丢弃过期响应，防止出处串行显示错误。 */
 function Passage({ id, item, onClose }) {
   const [lines,setLines] = useState(null)
@@ -2043,11 +3134,33 @@ function InterviewDock({ available, resizable, children }) {
     }), children)
 }
 
-function Conversation({ interview, preview, animation, busy, running, onAnswer, onSimulate, onStop, onFinish, onExport, onBack, onSummary }) {
+function Conversation({ interview, preview, animation, busy, running, autoCall = false, onConsumeAutoCall, onAnswer, onVoiceAnswer, onBargeInAbortStep, onSimulate, onStop, onFinish, onExport, onBack, onSummary }) {
   const draftKey = `parable-draft:${interview.id}`
   const [draft, setDraft] = useState(() => {
     try { return localStorage.getItem(draftKey) ?? '' } catch { return '' }
   })
+  const [callMode, setCallMode] = useState(() => Boolean(autoCall && interview.mode === 'human' && interview.status !== 'ended' && interview.source !== 'import'))
+  const [recoverableVoiceDraft, setRecoverableVoiceDraft] = useState(null)
+  useEffect(() => {
+    if (autoCall) {
+      if (interview.mode === 'human' && interview.status !== 'ended' && interview.source !== 'import') setCallMode(true)
+      onConsumeAutoCall?.()
+    }
+  }, [autoCall, interview.mode, interview.status, interview.source, onConsumeAutoCall])
+
+  // 文字模式下检查是否存在上次中断遗留的电话语音草稿，提示一键恢复进入通话。
+  useEffect(() => {
+    if (callMode || interview.mode !== 'human' || interview.status === 'ended' || interview.source === 'import') {
+      setRecoverableVoiceDraft(null)
+      return undefined
+    }
+    let alive = true
+    api(`/interviews/${encodeURIComponent(interview.id)}/voice-state`).then(state => {
+      if (alive && state?.draft?.combinedText?.trim()) setRecoverableVoiceDraft(state.draft)
+      else if (alive) setRecoverableVoiceDraft(null)
+    }).catch(() => {})
+    return () => { alive = false }
+  }, [callMode, interview.id, interview.mode, interview.status, interview.source])
   const [limit, setLimit] = useState(3)
   const [sidebarTab, setSidebarTab] = useState(null)
   const [roundSelection, setRoundSelection] = useState(null)
@@ -2214,6 +3327,23 @@ function Conversation({ interview, preview, animation, busy, running, onAnswer, 
   }, ended)
   const {recorder, voicePhase, voiceNote, setVoiceNote} = voice
   const listening = voicePhase === 'recording'
+  const canPhoneCall = !ended && !simulation && interview.source !== 'import'
+  const phoneCall = usePhoneCallSession({
+    interview,
+    active: canPhoneCall && callMode,
+    busy,
+    streamingQuestionText: preview?.action === 'step' ? preview.text : '',
+    streamingTurnKey: preview?.action === 'step' ? String(preview.previousMessageId ?? 'turn') : '',
+    onCommitTurn: (payload, onSaved) => onVoiceAnswer(payload, onSaved),
+    onBargeInAbortStep,
+    onResumeStep: () => onAnswer(''),
+  })
+  const exitCallMode = () => {
+    if (phoneCall.turnText.trim() && !draftRef.current.trim()) {
+      updateDraft(phoneCall.turnText.trim())
+    }
+    setCallMode(false)
+  }
   useEffect(() => () => {
     polishRun.current?.abort()
     polishRun.current = null
@@ -2276,6 +3406,12 @@ function Conversation({ interview, preview, animation, busy, running, onAnswer, 
         h('h2', { style: { fontFamily: T.sans, fontSize: 21, fontWeight: 600, margin: 0, color: T.ink } }, interview.title),
       ),
       h('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
+        canPhoneCall && h(Button, {
+          size: 'sm',
+          variant: callMode ? 'primary' : 'accent',
+          onClick: () => (callMode ? exitCallMode() : setCallMode(true)),
+          title: callMode ? '退出电话语音模式，回到文字输入' : '开启免手点连续电话语音访谈（支持思考停顿保护与语音打断）',
+        }, callMode ? '通话中 · 回文字' : '电话访谈'),
         (interview.preparationId || showProgress) && h(Button, {
           buttonRef:sidebarToggle, size:'sm', variant:visibleSidebarTab ? 'accent' : 'ghost',
           'aria-expanded':Boolean(visibleSidebarTab), 'aria-controls':'pw-interview-sidebar',
@@ -2315,6 +3451,7 @@ function Conversation({ interview, preview, animation, busy, running, onAnswer, 
       ref: index === displayMessages.length - 1 ? latestMessage : undefined,
     },
       h(MessageBubble, {
+          interviewId: interview.id,
           message,
           animate: isAnimatedQuestion(message),
           streaming: message === pending,
@@ -2388,11 +3525,31 @@ function Conversation({ interview, preview, animation, busy, running, onAnswer, 
               h(Button, { variant: 'danger', size: 'sm', disabled: busy, onClick: onFinish }, '结束访谈'),
             ),
           )
+          : canPhoneCall && callMode
+            ? h(VoiceCallDock, {
+              call: phoneCall,
+              busy,
+              onFinish,
+              onExit: exitCallMode,
+            })
           : showAnswer
             ? h(React.Fragment, null,
+              recoverableVoiceDraft
+                ? h('div', {
+                  style: {
+                    display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10,
+                    padding: '8px 12px', borderRadius: 8, background: T.accentMist, border: '1px solid #e3bcc3',
+                    fontFamily: T.sans, fontSize: 12.5, color: T.accentDeep, marginBottom: 6,
+                  },
+                },
+                  h('span', null, `检测到上次未发送的 ${recoverableVoiceDraft.segmentCount} 段电话语音草稿`),
+                  h(Button, { size: 'sm', variant: 'accent', onClick: () => setCallMode(true) }, '恢复电话访谈'),
+                )
+                : null,
               h('div', {className:'pw-answer-bar'},
                 h(Label, { hint: 'Ctrl + Enter 发送' }, '您的回答'),
                 h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+                  h(Button, { size: 'sm', variant: 'accent', disabled: busy || polishing || Boolean(voicePhase), onClick: () => setCallMode(true) }, '电话访谈'),
                   h(LocalVoiceButton,{voice,disabled:busy || polishing}),
                   h(Button, {
                     size: 'sm', variant: 'accent', disabled: busy || Boolean(voicePhase) || polishing || !draft.trim(), onClick: polishDraft,
@@ -2440,7 +3597,8 @@ function Conversation({ interview, preview, animation, busy, running, onAnswer, 
       h('div',{className:visibleSidebarTab ? 'pw-session-grid has-sidebar' : 'pw-session-grid'},
         h('div',{className:'pw-session-main'},history),
         tabs.length>0 && h(InterviewSidebar,{tabs,active:visibleSidebarTab,onTab:setSidebarTab,onClose:closeSidebar,panelRef:sidebar}))),
-    h(InterviewDock,{available,resizable:showAnswer},composer))
+    // 电话控台使用自适应完整高度展示全部通话控件，避免在默认 184px 固定高度内截断底部按钮。
+    h(InterviewDock,{available,resizable:showAnswer && !(canPhoneCall && callMode)},composer))
 }
 
 /* ------------------------------------------------------------------ *
@@ -3528,12 +4686,14 @@ function WorkbenchPage() {
   const [summaryBusy, setSummaryBusy] = useState(false)
   const [turnPreview, setTurnPreview] = useState(null)
   const [summaryPreview, setSummaryPreview] = useState(null)
+  const [autoCallId, setAutoCallId] = useState('')
+  const stepAbortRef = useRef(null)
   // Keep transient text tied to its interview and epoch. A final response can only update its owner.
-  async function streamTurn(id, action, epoch, previousMessageId) {
+  async function streamTurn(id, action, epoch, previousMessageId, signal) {
     try {
       const result = await generate('/interviews/'+id+'/'+action, {}, text => {
         if (epoch === epochRef.current) setTurnPreview({ id, action, epoch, text, previousMessageId })
-      })
+      }, signal)
       if (epoch !== epochRef.current) return null
       const lastMessage = result.messages.at(-1)
       if (action === 'step' && lastMessage?.actor === 'interviewer' && lastMessage.id !== previousMessageId) {
@@ -3656,14 +4816,54 @@ function WorkbenchPage() {
 
   const start = (input, onProgress) => guard(async () => {
     epochRef.current += 1
+    const wantAutoCall = Boolean(input.autoCall)
     if (input.sources?.length) {
       const preparationId = await requestPreparation(input.sources,onProgress)
       onProgress({stage:'start'})
       input = { mode: input.mode, title: input.title || '一次关于传承的对话', preparationId }
     }
     const interview = await api('/interviews', { method: 'POST', body: JSON.stringify(input) })
+    setAutoCallId(wantAutoCall ? interview.id : '')
     setCurrent(interview)
     setTab('interview')
+    await refresh()
+  })
+
+  const bargeInAbortStep = useCallback(() => {
+    stepAbortRef.current?.abort()
+    stepAbortRef.current = null
+  }, [])
+
+  const voiceAnswer = ({ content, mergeLastRespondent }, received) => guard(async () => {
+    if (!current) return
+    const epoch = epochRef.current
+    const id = current.id
+    let updated = current
+    if (content) {
+      updated = await api('/interviews/' + id + '/answer', {
+        method: 'POST',
+        body: JSON.stringify({
+          content,
+          commitVoiceDraft: true,
+          mergeLastRespondent: Boolean(mergeLastRespondent),
+          channel: 'voice-call',
+        }),
+      })
+    }
+    if (epoch !== epochRef.current) return
+    if (content) received?.()
+    setCurrent(updated)
+    const stepAbort = new AbortController()
+    stepAbortRef.current = stepAbort
+    try {
+      await streamTurn(id, 'step', epoch, updated.messages.at(-1)?.id, stepAbort.signal)
+    } catch (err) {
+      if (stepAbort.signal.aborted || err?.code === 'BARGE_IN_ABORTED' || err?.name === 'AbortError') return
+      throw err
+    } finally {
+      if (stepAbortRef.current === stepAbort) stepAbortRef.current = null
+    }
+    if (epoch !== epochRef.current) return
     await refresh()
   })
 
@@ -3891,9 +5091,13 @@ function WorkbenchPage() {
     body = current
       ? h(Conversation, {
         key: current.id, interview: current, busy, running,
+        autoCall: autoCallId === current.id,
+        onConsumeAutoCall: () => setAutoCallId(''),
         preview:turnPreview?.id === current.id && turnPreview.epoch === epochRef.current ? turnPreview : null,
         animation:animatedQuestion?.id === current.id && animatedQuestion.epoch === epochRef.current ? animatedQuestion : null,
         onAnswer: answer,
+        onVoiceAnswer: voiceAnswer,
+        onBargeInAbortStep: bargeInAbortStep,
         onSimulate: simulate,
         onStop: () => { stopRef.current = true },
         onFinish: finish,
@@ -3928,7 +5132,7 @@ function WorkbenchPage() {
       body: pendingDelete
         ? `「${pendingDelete.item.name || pendingDelete.item.title}」删除后不可恢复，` + (pendingDelete.type === 'documents'
           ? '原件、原文和总结一并删除。'
-          : '这场访谈的问答、总结与导入的原件一并删除。')
+          : '这场访谈的问答、原声录音、总结与导入的原件一并删除。')
         : '',
       confirmLabel: '删除',
       busy: deleting,

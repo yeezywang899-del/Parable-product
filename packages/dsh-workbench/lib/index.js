@@ -29,11 +29,25 @@ import { MAX_IMPORT_BYTES, parseDocument, transcriptFromText } from './import.js
 import { invalid, prepare, readPreparation, readSourceParagraphs, uploadSource } from './materials.js'
 
 import { documentArchive } from './documents.js'
+import {
+  appendVoiceDraftSegment,
+  clearVoiceDraft,
+  commitVoiceDraftToAudio,
+  DEFAULT_EOU_CONFIG,
+  evaluateTurnCompleteness,
+  purgeInterviewVoiceAssets,
+  readTurnAudio,
+  readVoiceDraft,
+  readVoiceRuntimeConfig,
+  serveAudioBuffer,
+  synthesizeInterviewerSpeech,
+  transcribeCloudWav,
+} from './voice-session.js'
 
 export const name = 'parable-workbench'
 
 /** 与 package.json 保持一致；改动时同步两处。 */
-export const VERSION = '0.7.20'
+export const VERSION = '0.8.0'
 
 /** 需要的 Cordis 服务。 */
 export const inject = ['webServer', 'agentLoop', 'agentDefaultModel', 'llm']
@@ -234,6 +248,56 @@ export function apply(ctx, config = {}) {
         }
 
         const root = await store()
+
+        if (route === '/voice/config' && method === 'GET') {
+          const catalog = speech?.catalog?.()
+          const provider = catalog?.providers?.find(p => p.id === 'sensevoice-local' && p.location === 'host-local')
+          const dshAsrPhase = provider?.preparation?.phase ?? 'unavailable'
+          const dshAsrReady = Boolean(provider && ['ready', 'standby', 'waking'].includes(dshAsrPhase))
+          const voiceRuntime = await readVoiceRuntimeConfig(root)
+          const asrMode = dshAsrReady
+            ? 'sensevoice-local'
+            : voiceRuntime.cloudAsrConfigured
+              ? 'cloud-asr'
+              : 'browser-fallback'
+          reply(res, 200, {
+            asrReady: dshAsrReady || voiceRuntime.cloudAsrConfigured,
+            asrMode,
+            asrPhase: dshAsrReady ? dshAsrPhase : (voiceRuntime.cloudAsrConfigured ? 'ready' : dshAsrPhase),
+            cloudAsrConfigured: voiceRuntime.cloudAsrConfigured,
+            maxAudioBytes: catalog?.maxAudioBytes ?? 15 * 1024 * 1024,
+            maxDurationSeconds: catalog?.maxDurationSeconds ?? 60,
+            ttsMode: voiceRuntime.mode,
+            cloudTtsConfigured: voiceRuntime.cloudConfigured,
+            eou: DEFAULT_EOU_CONFIG,
+          })
+          return
+        }
+
+        if (route === '/voice/eou' && method === 'POST') {
+          const body = await readBody(req)
+          reply(res, 200, evaluateTurnCompleteness(body?.text, {
+            silenceMs: body?.silenceMs,
+            transcribingCount: body?.transcribingCount,
+          }))
+          return
+        }
+
+        if (route === '/tts' && method === 'POST') {
+          const body = await readBody(req)
+          const abort = new AbortController()
+          res.once('close', () => abort.abort())
+          const synthesized = await synthesizeInterviewerSpeech(root, body?.text, abort.signal)
+          if (!res.destroyed && !res.writableEnded) {
+            res.statusCode = 200
+            res.setHeader('content-type', synthesized.contentType)
+            res.setHeader('cache-control', 'no-store')
+            res.setHeader('x-parable-tts-provider', synthesized.provider)
+            res.setHeader('content-length', synthesized.audio.length)
+            res.end(synthesized.audio)
+          }
+          return
+        }
 
         if (route === '/assets/mural.jpg' && method === 'GET') {
           const file = await readFile(new URL('../assets/mural.jpg', import.meta.url))
@@ -499,27 +563,125 @@ export function apply(ctx, config = {}) {
           return
         }
 
-        const match = route.match(/^\/interviews\/([a-zA-Z0-9-]+)(?:\/(answer|step|simulate|finish|export|debug|summary|folder))?$/)
+        const match = route.match(/^\/interviews\/([a-zA-Z0-9-]+)(?:\/(answer|step|simulate|finish|export|debug|summary|folder|voice-state|voice-segments|audio)(?:\/([a-zA-Z0-9_-]+))?)?$/)
         if (!match) {
           reply(res, 404, { error: '接口不存在', code: 'NOT_FOUND' })
           return
         }
 
-        const [, id, action] = match
+        const [, id, action, subId] = match
         const interview = await readInterview(root, id)
         if (!interview) {
           reply(res, 404, { error: '访谈不存在', code: 'NOT_FOUND' })
           return
         }
 
-        // 取消回收站：删除即销毁记录与导入的原件，不做软删除。与同场生成共用一把锁，避免写回。
+        // 取消回收站：删除即销毁记录、导入原件及关联语音原声，不做软删除。与同场生成共用一把锁，避免写回。
         if (method === 'DELETE' && action === undefined) {
           await withInterviewLock(id, async () => {
             await rm(join(root.interviewDir, id + '.json'), { force: true })
             await rm(join(root.root, 'imports', id), { recursive: true, force: true })
+            await purgeInterviewVoiceAssets(root, id)
           })
           releaseAgent?.(id)
           reply(res, 200, { id, title: interview.title, removed: true })
+          return
+        }
+
+        if (action === 'audio' && (method === 'GET' || method === 'HEAD')) {
+          if (!subId) {
+            reply(res, 400, { error: '缺少音频编号', code: 'MISSING_AUDIO_ID' })
+            return
+          }
+          const wav = await readTurnAudio(root, interview.id, subId)
+          serveAudioBuffer(req, res, wav, 'audio/wav')
+          return
+        }
+
+        if (action === 'voice-state' && method === 'GET') {
+          const draft = await readVoiceDraft(root, interview.id)
+          const last = interview.messages.at(-1)
+          reply(res, 200, {
+            interviewId: interview.id,
+            status: interview.status,
+            lastActor: last?.actor ?? null,
+            lastMessageId: last?.id ?? null,
+            needsInterviewerStep: interview.status === 'active' && last?.actor === 'respondent',
+            draft,
+            eou: evaluateTurnCompleteness(draft.combinedText, { silenceMs: 0 }),
+          })
+          return
+        }
+
+        if (action === 'voice-state' && method === 'DELETE') {
+          await withInterviewLock(interview.id, () => clearVoiceDraft(root, interview.id))
+          reply(res, 200, { cleared: true })
+          return
+        }
+
+        if (action === 'voice-segments' && method === 'POST') {
+          if (interview.status === 'ended') {
+            reply(res, 409, { error: '这场访谈已经结束', code: 'INTERVIEW_ENDED' })
+            return
+          }
+          if (req.headers['content-type'] !== 'audio/wav') {
+            reply(res, 415, { error: '录音分片格式无效，请使用 WAV 格式。', code: 'INVALID_AUDIO_TYPE' })
+            return
+          }
+          const catalog = speech?.catalog?.()
+          const provider = catalog?.providers?.find(p => p.id === 'sensevoice-local' && p.location === 'host-local')
+          const dshAsrReady = Boolean(provider && ['ready', 'standby', 'waking'].includes(provider.preparation?.phase))
+          const voiceRuntime = await readVoiceRuntimeConfig(root)
+          const maxBytes = catalog?.maxAudioBytes ?? 15 * 1024 * 1024
+          const fallbackText = (url.searchParams.get('fallbackText') ?? '').trim()
+
+          if (!dshAsrReady && !voiceRuntime.cloudAsrConfigured && !fallbackText) {
+            reply(res, 503, {
+              error: '语音转写尚未就绪：请在 DSH 启用本地 SenseVoice 模型，或配置 PARABLE_ASR_URL 转写接口。',
+              code: 'ASR_NOT_READY',
+            })
+            return
+          }
+
+          const abort = new AbortController()
+          res.once('close', () => abort.abort())
+          const wavBuffer = await readRawBody(req, maxBytes, '单段语音过长，已超出转写上限')
+          let recognizedText = fallbackText
+          let transcribedBy = 'browser-fallback'
+
+          if (dshAsrReady) {
+            const result = await speech.transcribe({
+              audioBase64: wavBuffer.toString('base64'),
+              providerId: provider.id,
+              language: 'zh',
+            }, abort.signal)
+            recognizedText = String(result?.text ?? '').trim()
+            transcribedBy = 'sensevoice-local'
+          } else if (voiceRuntime.cloudAsrConfigured) {
+            const result = await transcribeCloudWav(root, wavBuffer, abort.signal)
+            recognizedText = result.text || fallbackText
+            transcribedBy = result.provider
+          }
+
+          const staged = await withInterviewLock(interview.id, () =>
+            appendVoiceDraftSegment(root, interview.id, { wavBuffer, text: recognizedText }),
+          )
+          const eou = evaluateTurnCompleteness(staged.draft.combinedText, { silenceMs: 0 })
+          if (!res.destroyed) {
+            reply(res, 200, {
+              saved: staged.saved,
+              transcribedBy,
+              text: recognizedText,
+              segment: staged.segment,
+              draft: staged.draft,
+              eou,
+            })
+          }
+          return
+        }
+
+        if (subId !== undefined) {
+          reply(res, 404, { error: '接口不存在', code: 'NOT_FOUND' })
           return
         }
 
@@ -658,13 +820,19 @@ export function apply(ctx, config = {}) {
 
         if (action === 'answer') {
           const body = await readBody(req)
-          const updated = await appendAnswer(root, interview.id, body?.content)
+          const updated = await appendAnswer(root, interview.id, body?.content, {
+            mergeLastRespondent: body?.mergeLastRespondent === true,
+            channel: body?.channel === 'voice-call' ? 'voice-call' : undefined,
+            resolveAudio: body?.commitVoiceDraft
+              ? (mergeAudioId) => commitVoiceDraftToAudio(root, interview.id, { mergeAudioId })
+              : undefined,
+          })
           reply(res, 200, updated)
           return
         }
 
         if (action === 'step') {
-          await modelOutput(req, res, notify => runInterviewerTurn(ctx, root, interview, notify))
+          await modelOutput(req, res, (notify, signal) => runInterviewerTurn(ctx, root, interview, notify, signal))
           return
         }
 

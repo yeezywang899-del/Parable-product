@@ -224,7 +224,10 @@ async function ensureAgent(ctx, store, interview, role) {
  * @param {string} input
  * @returns {Promise<string | {empty: true, types: string}>}
  */
-async function attempt(ctx, agent, input, onText) {
+async function attempt(ctx, agent, input, onText, signal) {
+  if (signal?.aborted) {
+    throw Object.assign(new Error('受访者继续发言，已暂停本轮追问生成'), { statusCode: 499, code: 'BARGE_IN_ABORTED' })
+  }
   const collected = []
   // A DSH process can run several interviews. Match the producer before touching the preview.
   const blocks = new Map()
@@ -241,13 +244,29 @@ async function attempt(ctx, agent, input, onText) {
   const dispose = ctx.on('session/event', (session, event) => {
     if (session === agent.session) collected.push(event)
   })
+  let wakePoll = null
+  const onAbort = () => {
+    try { agent?.cancel?.({ kind: 'aborted' }) } catch {}
+    wakePoll?.()
+  }
+  signal?.addEventListener('abort', onAbort, { once: true })
 
   try {
     agent.followup(userMessage(input))
     const startedAt = Date.now()
     const deadline = startedAt + TURN_TIMEOUT_MS
     while (Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 250))
+      if (signal?.aborted) {
+        throw Object.assign(new Error('受访者继续发言，已暂停本轮追问生成'), { statusCode: 499, code: 'BARGE_IN_ABORTED' })
+      }
+      await new Promise((resolve) => {
+        wakePoll = resolve
+        setTimeout(resolve, 250)
+      })
+      wakePoll = null
+      if (signal?.aborted) {
+        throw Object.assign(new Error('受访者继续发言，已暂停本轮追问生成'), { statusCode: 499, code: 'BARGE_IN_ABORTED' })
+      }
       const reply = collected.filter((event) => event.type === 'assistant/message').at(-1)
       // DSH can durably emit assistant/message with a partial body on cancellation
       // or on an output limit. Only a successful turn belongs in the family record.
@@ -260,6 +279,7 @@ async function attempt(ctx, agent, input, onText) {
       if (agent.status === 'idle' && Date.now() - startedAt > 3000) break
     }
   } finally {
+    signal?.removeEventListener('abort', onAbort)
     offStream?.()
     dispose?.()
   }
@@ -280,14 +300,14 @@ async function attempt(ctx, agent, input, onText) {
  * @param {string} input
  * @returns {Promise<{text: string, reasoning: string, durationMs: number}>}
  */
-async function runTurn(ctx, agent, input, onText) {
+async function runTurn(ctx, agent, input, onText, signal) {
   const startedAt = Date.now()
-  const first = await attempt(ctx, agent, input, onText)
+  const first = await attempt(ctx, agent, input, onText, signal)
   if (!first.empty) {
     return { text: first.text, reasoning: first.reasoning, durationMs: Date.now() - startedAt }
   }
 
-  const retry = await attempt(ctx, agent, '请直接输出你这一段发言本身，不要输出思考过程，也不要空着。', onText)
+  const retry = await attempt(ctx, agent, '请直接输出你这一段发言本身，不要输出思考过程，也不要空着。', onText, signal)
   if (!retry.empty) {
     return { text: retry.text, reasoning: retry.reasoning, durationMs: Date.now() - startedAt }
   }
@@ -326,12 +346,34 @@ export async function withInterviewLock(id, task) {
  * @param {string} id
  * @param {string} content
  */
-export async function appendAnswer(store, id, content) {
+export async function appendAnswer(store, id, content, options = {}) {
   return serialize(id, async () => {
     const interview = await readInterview(store, id)
     if (!interview) throw Object.assign(new Error('这场访谈的记录已不存在'), { statusCode: 404 })
     if (interview.status === 'ended') throw Object.assign(new Error('这场访谈已经结束'), { statusCode: 409 })
-    appendMessage(interview, 'respondent', content ?? '')
+    const clean = String(content ?? '').trim()
+    const last = interview.messages.at(-1)
+    const merging = Boolean(options.mergeLastRespondent && last?.actor === 'respondent')
+    if (merging) {
+      if (!clean) throw Object.assign(new Error('发言内容为空'), { statusCode: 400 })
+      const audio = typeof options.resolveAudio === 'function'
+        ? await options.resolveAudio(last.audio?.id)
+        : options.audio
+      const joiner = /[。！？!?.，、；：]$/.test(last.content) ? '' : '，'
+      last.content = `${last.content}${joiner}${clean}`
+      last.updatedAt = new Date().toISOString()
+      if (audio) last.audio = audio
+      if (options.channel) last.channel = options.channel
+      await writeInterview(store, interview)
+      return interview
+    }
+    const audio = typeof options.resolveAudio === 'function'
+      ? await options.resolveAudio(undefined)
+      : options.audio
+    const extra = {}
+    if (audio) extra.audio = audio
+    if (options.channel) extra.channel = options.channel
+    appendMessage(interview, 'respondent', clean, extra)
     await writeInterview(store, interview)
     return interview
   })
@@ -343,7 +385,7 @@ export async function appendAnswer(store, id, content) {
  * @param {any} store
  * @param {any} interview
  */
-export async function runInterviewerTurn(ctx, store, interview, onText) {
+export async function runInterviewerTurn(ctx, store, interview, onText, signal) {
   return serialize(interview.id, async () => {
     // 并发或重试时重新读盘：以最新消息为准，避免基于过期快照重复生成。
     const latest = await readInterview(store, interview.id)
@@ -380,15 +422,24 @@ export async function runInterviewerTurn(ctx, store, interview, onText) {
       if (next !== lastPreview) { lastPreview = next; onText(next) }
     })
     const generate = async prompt => {
-      if (!prep) return runTurn(ctx, agent, prompt, preview)
+      if (!prep) return runTurn(ctx, agent, prompt, preview, signal)
       const start = Date.now()
       const text = await askModel(ctx, role + '\n' + VISION_CONTRACT + '\n接着本人最新回答提一个问题，旧材料中的评价保持原归属。', {
         history: interview.messages.slice(-10).map(m => ({ id: m.id, actor: m.actor, text: m.content.slice(-2200) })),
         state: context, background: retrieveBackground(prep, last.content), instruction: prompt === input ? '' : prompt,
-      }, { onText:preview })
+      }, { onText:preview, signal })
       return { text, reasoning: '', durationMs: Date.now() - start }
     }
-    let { text: raw, reasoning, durationMs } = await generate(input)
+    let result
+    try {
+      result = await generate(input)
+    } catch (error) {
+      if (signal?.aborted || error?.code === 'BARGE_IN_ABORTED') {
+        releaseAgent(interview.id)
+      }
+      throw error
+    }
+    let { text: raw, reasoning, durationMs } = result
     let parsed = parseVisionReply(raw)
     parsed.body = visibleQuestion(parsed.body, true)
 
@@ -440,6 +491,9 @@ export async function runInterviewerTurn(ctx, store, interview, onText) {
       stale,
     }
 
+    if (signal?.aborted) {
+      throw Object.assign(new Error('受访者继续发言，已暂停本轮追问生成'), { statusCode: 499, code: 'BARGE_IN_ABORTED' })
+    }
     appendMessage(interview, 'interviewer', parsed.body, { trace, visionState, visionStale: stale })
     await writeInterview(store, interview)
     await logTurn(store, interview, {
